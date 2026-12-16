@@ -1,6 +1,6 @@
 # dsh-agenthub
 
-AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.2).
+AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.3).
 
 The local AgentHub owns all data, rules and the `pctx` CLI. This plugin is a thin adapter. It does **not** bundle a Seed.
 

@@ -237,6 +237,7 @@ window.__ModuleLoader__.load({
 .ah-release-title { font-size: 13.5px; font-weight: 600; }
 .ah-release-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .ah-check { display: inline-flex; align-items: center; gap: 6px; color: var(--ah-muted); font-size: 12.5px; cursor: pointer; }
+.ah-repo-default { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; font-size: 12.5px; }
 .ah-linkbtn { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 10px; border: 1px solid var(--ah-line); border-radius: 8px; font-size: 12.5px; color: inherit; text-decoration: none; white-space: nowrap; }
 .ah-linkbtn:hover { border-color: var(--ah-brand); }
 .ah-title-search { width: 250px; max-width: 100%; }
@@ -424,8 +425,6 @@ window.__ModuleLoader__.load({
       const [review, setReview] = useState(null);
       const [reviewTarget, setReviewTarget] = useState('');
       const [hubPathInput, setHubPathInput] = useState('');
-      const [hubUrl, setHubUrl] = useState('');
-      const [hubSourceId, setHubSourceId] = useState('');
       const [seedRepoInput, setSeedRepoInput] = useState('');
       const [pluginRepoInput, setPluginRepoInput] = useState('');
       const [seedReleasesData, setSeedReleasesData] = useState(null);
@@ -517,10 +516,6 @@ window.__ModuleLoader__.load({
             setState(data);
             if (data?.hub) {
               setHubPathInput(data.hub.hubPath || '');
-              const sources = Array.isArray(data.hub.seedSources) ? data.hub.seedSources : [];
-              setHubSourceId((prev) => (sources.some((s) => s.id === prev)
-                ? prev
-                : ((sources.find((s) => s.url) || sources[0] || {}).id || '')));
             }
             // The project rail is workspace-scoped: only show the project that
             // the selected workspace resolves to. Other Hub projects stay hidden
@@ -585,7 +580,6 @@ window.__ModuleLoader__.load({
       const projects = current ? allProjects.filter((p) => p.id === current.project) : [];
       const selectedProject = projects.find((p) => p.id === selected) || null;
       const hub = state?.hub || null;
-      const hubSources = Array.isArray(hub?.seedSources) ? hub.seedSources : [];
       const hubStatusLabel = !hub ? ''
         : (hub.compat === 'ok' ? `Seed v${hub.seedVersion || '?'} · 契约 ${hub.contractVersion ?? '?'}`
           : (hub.compat === 'legacy' || hub.compat === 'legacy_capabilities_missing' ? '旧版 Seed · 兼容模式'
@@ -735,38 +729,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function doInitHub() {
-        const target = hubPathInput.trim();
-        const sources = Array.isArray(state?.hub?.seedSources) ? state.hub.seedSources : [];
-        const selectedSource = sources.find((s) => s.id === hubSourceId);
-        const url = hubUrl.trim() || selectedSource?.url || '';
-        if (!target) {
-          setError('请填写新 Hub 的目标目录（不存在或空目录）。');
-          return;
-        }
-        if (!url) {
-          setError('没有可用的 Seed URL：请在插件配置 seedSources 中填写，或在上方粘贴 Seed 压缩包地址。');
-          return;
-        }
-        setNotice('');
-        setError('');
-        setBusy('hub-init');
-        try {
-          const info = await call('hub-init', {
-            targetPath: target, url,
-            sourceId: hubUrl.trim() ? 'custom-url' : hubSourceId,
-            sourceLabel: hubUrl.trim() ? 'custom-url' : (selectedSource?.label || hubSourceId),
-          }, 150000);
-          setHubUrl('');
-          setNotice(`已下载并初始化：${info.hubPath} · Seed ${info.seedVersion || '未声明版本'} · 契约 ${info.contractVersion ?? '?'}`);
-          setTick((t) => t + 1);
-        } catch (err) {
-          setError(String(err?.message ?? err));
-        } finally {
-          setBusy('');
-        }
-      }
-
       async function loadSeedReleases() {
         setError('');
         setNotice('');
@@ -816,7 +778,7 @@ window.__ModuleLoader__.load({
           }, 600000);
           setHubPathInput(info.hubPath || '');
           setReleaseTarget('');
-          setNotice(`已安装并绑定 Seed ${info.seedVersion || rel.version}：${info.hubPath}`);
+          setNotice(`已安装并切换到 Seed ${info.seedVersion || rel.version}：${info.hubPath}${copyProjectsToNew ? '；已复制当前 Hub 的 projects/（旧 Hub 保留）' : '；未复制 projects/'}`);
           setTick((t) => t + 1);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -1545,6 +1507,10 @@ window.__ModuleLoader__.load({
       }
 
       function renderSettings() {
+        const seedOfficial = hub?.officialSeedRepo || '';
+        const pluginOfficial = hub?.officialPluginRepo || '';
+        const seedIsOfficial = Boolean(seedOfficial) && seedRepoInput.trim().toLowerCase() === seedOfficial.toLowerCase();
+        const pluginIsOfficial = Boolean(pluginOfficial) && pluginRepoInput.trim().toLowerCase() === pluginOfficial.toLowerCase();
         return e(
           React.Fragment,
           null,
@@ -1569,47 +1535,40 @@ window.__ModuleLoader__.load({
             hub?.envOverride ? e('div', { className: 'ah-msg', 'data-tone': 'error', style: { marginTop: 12 } }, '当前环境变量 AGENTHUB_HOME 优先于绑定文件；要让页面里的绑定生效，请移除该环境变量。') : null,
           ),
           e('section', { className: 'ah-panel' },
-            e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, 'Hub 位置 / 新目录')),
-            e('div', { className: 'ah-form-row' },
-              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: hubPathInput, placeholder: 'C:/path/to/AgentHub（或本地已有 Seed 目录）', onChange: (ev) => setHubPathInput(ev.target.value) }),
+            e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, '切换到已有 Seed')),
+            e('p', { className: 'ah-note', style: { marginBottom: 10 } }, '如果你已经下载或 clone 了 Seed，把它作为当前 Hub 使用。下方路径就是“校验并绑定”的输入对象。'),
+            e('label', { className: 'ah-label' }, '已有 Seed 根目录'),
+            e('div', { className: 'ah-form-row', style: { marginTop: 6 } },
+              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: hubPathInput, placeholder: '例如 D:/AgentHub（目录内应有 seed.json、hub.yaml）', onChange: (ev) => setHubPathInput(ev.target.value) }),
+              e('button', { className: 'ah-btn', 'data-tone': 'primary', onClick: doBindHub, disabled: busy !== '' || !hubPathInput.trim() }, busy === 'hub-bind' ? '校验中…' : '校验并绑定'),
             ),
-            e('p', { className: 'ah-note' }, `绑定写入 ${hub?.binding?.path || '~/.dsh/agenthub.json'}。优先级：AGENTHUB_HOME > 绑定文件 > 默认 hubPath。切换不会移动旧 Hub 数据。`),
-            e('div', { className: 'ah-setup-block' },
-              e('div', { className: 'ah-h3' }, '使用已有 Seed'),
-              e('p', { className: 'ah-note' }, '选择一个已存在的 Hub / Seed 目录（本地文件夹或 Git clone 均可）。'),
-              e('div', { className: 'ah-actions', style: { marginTop: 12 } },
-                e('button', { className: 'ah-btn', 'data-tone': 'primary', onClick: doBindHub, disabled: busy !== '' || !hubPathInput.trim() }, busy === 'hub-bind' ? '校验中…' : '绑定已有 Seed'),
-              ),
-            ),
-            e('div', { className: 'ah-setup-block' },
-              e('div', { className: 'ah-h3' }, '从远程源初始化新 Hub'),
-              e('p', { className: 'ah-note' }, '下载 Seed ZIP 到上面的 Hub 路径；该路径必须是空目录或不存在。已有本地 Seed 用上面的“绑定已有 Seed”。'),
-              e('div', { className: 'ah-form-row', style: { marginTop: 12 } },
-                e('select', { className: 'ah-select', style: { width: 190 }, value: hubSourceId, onChange: (ev) => { setHubSourceId(ev.target.value); setHubUrl(''); } },
-                  ...hubSources.map((s) => e('option', { value: s.id, key: s.id, disabled: !s.url }, s.url ? s.label : `${s.label}（未配置 URL）`)),
-                ),
-                e('input', { className: 'ah-input', style: { flex: 1, minWidth: 260 }, value: hubUrl, placeholder: '或粘贴 Seed .zip 地址（HTTPS）', onChange: (ev) => setHubUrl(ev.target.value) }),
-                e('button', { className: 'ah-btn', onClick: doInitHub, disabled: busy !== '' || !hubPathInput.trim() || !(hubUrl.trim() || hubSources.find((s) => s.id === hubSourceId)?.url) }, busy === 'hub-init' ? '下载校验中…' : '下载并初始化'),
-              ),
-            ),
-            e('p', { className: 'ah-note' }, '插件不内置 Seed，源 URL 在插件配置 seedSources 中填写；改 Seed 前先读 Hub 根目录的 DEVELOPMENT.md，并在完成后更新版本记录。'),
+            e('p', { className: 'ah-note' }, '点击“校验并绑定”只做三件事：校验该目录是有效 Seed 且契约兼容 → 把 hubPath 写入绑定文件 → 切换当前 Hub。它不会下载、复制、移动或删除任何文件，也不会改动旧 Hub 的 projects/。'),
+            e('p', { className: 'ah-note' }, `绑定文件：${hub?.binding?.path || '~/.dsh/agenthub.json'}。优先级：AGENTHUB_HOME > 绑定文件 > 默认 hubPath。`),
           ),
           e('section', { className: 'ah-panel' },
-            e('div', { className: 'ah-panel-head' },
-              e('h2', { className: 'ah-h2' }, 'Seed 版本（GitHub Releases）'),
-              e('span', { className: 'ah-spacer' }),
-              e('span', { className: 'ah-muted' }, `官方仓库：${hub?.officialSeedRepo || '—'}`),
-            ),
-            e('p', { className: 'ah-note' }, '从 GitHub Release 读取指定版本 Seed；下载后校验 SHA256、读取 seed.json 的 contractVersion，兼容才安装并绑定。安装目标是新目录，不会覆盖当前 Hub。'),
+            e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, '安装新 Seed（GitHub Releases）')),
+            e('p', { className: 'ah-note' }, '从 GitHub 仓库读取已发布版本；安装到新的版本目录后自动切换当前 Hub，不会覆盖旧 Hub。'),
             e('div', { className: 'ah-form-row' },
-              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: seedRepoInput, onChange: (ev) => setSeedRepoInput(ev.target.value), placeholder: 'GitHub 仓库 owner/repo（官方或自定义）' }),
-              e('button', { type: 'button', className: 'ah-btn', onClick: loadSeedReleases, disabled: busy !== '' || !seedRepoInput.trim() }, busy === 'seed-release-list' ? '读取中…' : '读取 Seed 版本'),
+              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: seedRepoInput, onChange: (ev) => setSeedRepoInput(ev.target.value), placeholder: 'GitHub 仓库 owner/repo（留空使用官方仓库）' }),
+              e('button', { type: 'button', className: 'ah-btn', onClick: loadSeedReleases, disabled: busy !== '' }, busy === 'seed-release-list' ? '读取中…' : '读取可安装版本'),
+            ),
+            e('div', { className: 'ah-repo-default' },
+              e('span', { className: 'ah-muted' }, seedOfficial ? `官方默认：${seedOfficial}` : '正在读取官方默认仓库…'),
+              seedOfficial && !seedIsOfficial ? e('button', { type: 'button', className: 'ah-linkbtn', onClick: () => setSeedRepoInput(seedOfficial) }, '使用官方地址') : null,
             ),
             e('div', { className: 'ah-form-row', style: { marginTop: 10 } },
-              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: releaseTarget, onChange: (ev) => setReleaseTarget(ev.target.value), placeholder: '安装目录（留空：~/AgentHub-Seeds/v<版本>），必须为空或不存在' }),
-              e('label', { className: 'ah-check' },
-                e('input', { type: 'checkbox', checked: copyProjectsToNew, onChange: (ev) => setCopyProjectsToNew(ev.target.checked) }),
-                '复制当前 Hub 的 projects/ 到新版本',
+              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: releaseTarget, onChange: (ev) => setReleaseTarget(ev.target.value), placeholder: '安装目录（留空：~/AgentHub-Seeds/v<版本>；必须为空或不存在）' }),
+            ),
+            e('p', { className: 'ah-note' }, '安装目录留空时使用 ~/AgentHub-Seeds/v<版本>；目录必须为空或尚不存在。'),
+            e('label', { className: 'ah-check', style: { marginTop: 10, alignItems: 'flex-start' } },
+              e('input', { type: 'checkbox', checked: copyProjectsToNew, onChange: (ev) => setCopyProjectsToNew(ev.target.checked) }),
+              e('span', null,
+                '迁移当前项目（自动复制 projects/，默认勾选）',
+                e('span', { className: 'ah-muted', style: { display: 'block', fontWeight: 400, marginTop: 2, lineHeight: 1.6 } },
+                  copyProjectsToNew
+                    ? `将把当前 Hub（${hub?.hubPath || '当前未绑定'}）的 projects/ 复制到新版本；旧 Hub 原样保留，不移动、不删除。`
+                    : '不复制：新版本只含 Seed 模板，旧项目的知识不会自动带过去。',
+                ),
               ),
             ),
             seedReleasesData
@@ -1623,7 +1582,7 @@ window.__ModuleLoader__.load({
                   ),
                   e('div', { className: 'ah-release-actions' },
                     rel.compatible
-                      ? e('button', { type: 'button', className: 'ah-btn ah-btn-sm', 'data-tone': 'primary', disabled: busy !== '', onClick: () => installSeedRelease(rel) }, releaseInstallingTag === rel.tag ? '下载安装中…' : '下载并绑定')
+                      ? e('button', { type: 'button', className: 'ah-btn ah-btn-sm', 'data-tone': 'primary', disabled: busy !== '', onClick: () => installSeedRelease(rel) }, releaseInstallingTag === rel.tag ? '安装中…' : '安装并切换')
                       : e('span', { className: 'ah-chip', 'data-tone': 'warn' }, '不兼容'),
                     rel.htmlUrl ? e('a', { className: 'ah-linkbtn', href: rel.htmlUrl, target: '_blank', rel: 'noreferrer' }, 'GitHub Release') : null,
                   ),
@@ -1636,8 +1595,12 @@ window.__ModuleLoader__.load({
             e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, 'DSH 插件版本（GitHub Releases）')),
             e('p', { className: 'ah-note' }, '读取插件 Release 元数据，查看每个版本支持的 Seed 契约。插件不会自我替换：下载对应版本后，请用 DSH 插件管理安装/降级。'),
             e('div', { className: 'ah-form-row' },
-              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: pluginRepoInput, onChange: (ev) => setPluginRepoInput(ev.target.value), placeholder: 'GitHub 仓库 owner/repo' }),
-              e('button', { type: 'button', className: 'ah-btn', onClick: loadPluginReleases, disabled: busy !== '' || !pluginRepoInput.trim() }, busy === 'plugin-release-list' ? '读取中…' : '读取插件版本'),
+              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: pluginRepoInput, onChange: (ev) => setPluginRepoInput(ev.target.value), placeholder: 'GitHub 仓库 owner/repo（留空使用官方仓库）' }),
+              e('button', { type: 'button', className: 'ah-btn', onClick: loadPluginReleases, disabled: busy !== '' }, busy === 'plugin-release-list' ? '读取中…' : '读取插件版本'),
+            ),
+            e('div', { className: 'ah-repo-default' },
+              e('span', { className: 'ah-muted' }, pluginOfficial ? `官方默认：${pluginOfficial}` : '正在读取官方默认仓库…'),
+              pluginOfficial && !pluginIsOfficial ? e('button', { type: 'button', className: 'ah-linkbtn', onClick: () => setPluginRepoInput(pluginOfficial) }, '使用官方地址') : null,
             ),
             pluginReleasesData
               ? e('div', { className: 'ah-release-list' },
