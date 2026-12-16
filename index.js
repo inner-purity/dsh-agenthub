@@ -49,7 +49,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.0';
+const PLUGIN_VERSION = '0.5.1';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -78,8 +78,41 @@ function sha256Bytes(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-function githubHeaders(extra = {}) {
-  const token = String(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+let githubCredentialCache = { at: 0, token: '' };
+
+function readGitCredentialToken() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => { if (!settled) { settled = true; resolve(value || ''); } };
+    try {
+      const child = execFile('git', ['credential', 'fill'], {
+        timeout: 6000, windowsHide: true, maxBuffer: 64 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      }, (_err, stdout) => {
+        const text = String(stdout || '');
+        const m = text.match(/^password=(.+)$/m);
+        finish(m ? m[1].trim() : '');
+      });
+      child.on('error', () => finish(''));
+      child.stdin?.on('error', () => {});
+      child.stdin?.end('protocol=https\nhost=github.com\n\n');
+    } catch {
+      finish('');
+    }
+  });
+}
+
+async function resolveGithubToken() {
+  const env = String(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  if (env) return env;
+  if (Date.now() - githubCredentialCache.at < 5 * 60 * 1000) return githubCredentialCache.token;
+  const token = await readGitCredentialToken();
+  githubCredentialCache = { at: Date.now(), token };
+  return token;
+}
+
+async function githubHeaders(extra = {}) {
+  const token = await resolveGithubToken();
   return {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -92,7 +125,7 @@ function githubHeaders(extra = {}) {
 async function githubJson(url, timeoutMs = 20000) {
   let res;
   try {
-    res = await fetch(url, { headers: githubHeaders(), signal: AbortSignal.timeout(timeoutMs) });
+    res = await fetch(url, { headers: await githubHeaders(), signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
     throw new Error(`GitHub 请求失败：${String(err?.message ?? err)}`);
   }
@@ -100,7 +133,7 @@ async function githubJson(url, timeoutMs = 20000) {
     let detail = '';
     try { detail = (await res.text()).slice(0, 300); } catch { /* ignore */ }
     let hint = '';
-    if (res.status === 403 || res.status === 429) hint = '（公共仓库可匿名读取；私有仓库请设置 GITHUB_TOKEN 环境变量）';
+    if (res.status === 403 || res.status === 429) hint = '（GitHub API 速率限制或私有仓库鉴权失败；请设置 GITHUB_TOKEN，或在 Git 凭据管理器登录 github.com）';
     throw new Error(`GitHub API HTTP ${res.status} ${res.statusText}${hint}${detail ? ' · ' + detail : ''}`);
   }
   return await res.json();
@@ -108,11 +141,13 @@ async function githubJson(url, timeoutMs = 20000) {
 
 async function githubAssetBuffer(asset, timeoutMs = 120000) {
   if (!asset || (!asset.url && !asset.browser_download_url)) throw new Error('Release 缺少可下载的资产');
+  // Asset API URLs are authenticated and redirect to the object storage; this
+  // works for both public and private repositories when a token is available.
   const url = asset.url || asset.browser_download_url;
   let res;
   try {
     res = await fetch(url, {
-      headers: githubHeaders({ Accept: 'application/octet-stream' }),
+      headers: await githubHeaders({ Accept: 'application/octet-stream' }),
       redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -124,7 +159,7 @@ async function githubAssetBuffer(asset, timeoutMs = 120000) {
 }
 
 const releaseListCache = new Map();
-const RELEASE_CACHE_TTL_MS = 60 * 1000;
+const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 async function githubReleaseList(repoFull) {
   const repo = parseGithubRepo(repoFull);
