@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentHub 项目上下文",
+    "description": "把 DSH 会话接到本地 AgentHub：动态绑定 Hub 位置、从 GitHub/Gitee/本地 Seed 初始化并显示版本、兼容性门控、项目面板与 /agenthub 命令、自动召回（verified-only）、队列化 LLM curator 与知识审阅，以及五个 agenthub_* 工具。插件不内置 Seed；数据、规则与 pctx 仍在本地 Hub 中。"
+  }
+}

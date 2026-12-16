@@ -1,0 +1,17 @@
+- insert:
+    - id: dsh-agenthub
+      name: '@local/dsh-agenthub'
+      config:
+        python: py
+        autoRecall: true
+        autoCapture: true
+        client: true
+        autoRecallMinScore: 4
+        curator: true
+        seedSources:
+          github:
+            label: GitHub
+            url: ''
+          gitee:
+            label: Gitee
+            url: ''

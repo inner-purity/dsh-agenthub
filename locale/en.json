@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentHub project context",
+    "description": "Connects DSH sessions to a local AgentHub: dynamic Hub binding, Seed initialization (GitHub/Gitee/local) with version and compatibility checks, sidebar project page and /agenthub commands, verified-only auto recall, queued LLM curation, knowledge review, and five agenthub_* tools. No Seed is bundled; files, rules and pctx stay in the local Hub."
+  }
+}
