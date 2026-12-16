@@ -4,14 +4,14 @@ AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.3).
 
 The local AgentHub owns all data, rules and the `pctx` CLI. This plugin is a thin adapter. It does **not** bundle a Seed.
 
-## Hub binding and Seed initialization (v0.5)
+## Hub binding and Seed versions (v0.5)
 
 - Binding file: `%DSH_HOME%/agenthub.json` (DSH_HOME defaults to `%USERPROFILE%/.dsh`), e.g. `{"hubPath":"C:/path/to/AgentHub"}`. Any folder chosen by the user can be bound.
 - Priority: `AGENTHUB_HOME` env > binding file > plugin row `hubPath` (default `~/Documents/AgentHub`). `pctxPath` is derived from the chosen hub unless explicitly configured.
-- The AgentHub page has a **Hub 位置与 Seed** panel: shows seedVersion / contractVersion / pctxVersion / plugin version / features / binding source; **绑定已有 Seed** validates and writes the binding; **从远程源创建新 Hub** downloads a Seed `.zip` from GitHub/Gitee/custom URL into an empty/new directory, extracts, validates and binds. It never overwrites a non-empty directory. Existing local Seed folders are supported by binding them directly.
-- `seedSources` config is `[{id,label,url}]` or `{github:{label,url},gitee:{label,url}}`; blank URLs are shown as “未配置 URL”. The UI also has a custom zip URL field. **The repo URLs are not filled yet** (awaiting GitHub/Gitee publishing).
+- The AgentHub page has a **current Hub** summary, a **切换到已有 Seed** panel (the path input is the existing Seed root containing `seed.json` / `hub.yaml`; **校验并绑定** validates it, writes `hubPath`, and switches the current Hub — it never downloads, copies, moves, or deletes files), and an **安装新 Seed (GitHub Releases)** panel for installing another version into a new directory and switching to it.
+- `seedSources` config is legacy `[{id,label,url}]` / `{github,{label,url},gitee}` data; the Settings page no longer exposes the old remote ZIP wizard, and the `hub-init` host route remains only for compatibility. Remote installs use the versioned release manager instead.
 - Compatibility: `seed.json` has `seedVersion` / `contractVersion` / `minPluginVersion` / `features`; the plugin reads `pctx capabilities --json`. Supported contract range is `1..2`. Newer contract → refuse bind/init and ask to upgrade plugin; legacy (no manifest/no capabilities) → basic compat mode and auto-recall fallback; review UI hidden unless `knowledge.review` capability exists. Unknown file layouts are not parsed.
-- Seed has no `projects/`; binding never moves/copies user data. Seed upgrades/migration are not implemented yet.
+- Binding never copies or moves user data. A Release install creates a new version directory; the `projects/` migration checkbox is on by default and copies the current Hub's `projects/` to the new directory while leaving the old Hub untouched. In-place Seed migration is not implemented.
 
 ## Dynamic binding in code
 
@@ -41,7 +41,7 @@ Knowledge lifecycle is on the `pctx` CLI: `remember` has near-duplicate blocking
 - **Per-turn knowledge-capture prompt**: the `conversation.chat.turnTail` slot shows a card at the end of each latest handled turn: 本次不沉淀 / 本次沉淀 / 本会话持续沉淀 / 本会话始终不沉淀. Default policy is `ask`; an unanswered turn is not queued and is marked skipped when the next turn arrives. After a decision, the card shows the outcome and a “本会话沉淀” select (每轮询问 / 持续沉淀 / 始终不沉淀) to change the session policy for subsequent turns. Policy/outcomes live in `%DSH_HOME%/agenthub-sessions.json`; pending turn content is memory-only until saved, and `off/never` never deletes already queued items or existing candidates.
 - **GitHub Release version manager**: Settings lists Seed releases from an official or custom `owner/repo` (`seed-releases`), shows `seedVersion` / `contractVersion` / features and compatibility; `seed-install-release` resolves a pinned tag, verifies the release asset sha256 + contract, installs into a new empty directory (default `~/AgentHub-Seeds/v<version>`) and optionally copies the current Hub's `projects/` without changing the old Hub. Plugin releases are listed by `plugin-releases` with `supportedContracts` and zip download links; the plugin never self-replaces — install a chosen version through DSH plugin management. Release tags/artifacts are built by each repository's `.github/workflows/release.yml`; tags are immutable.
 - **Stable discovery (API-free primary)**: each repository keeps a static `release-index.json` on `main`, updated by its release workflow. The host reads it from `raw.githubusercontent.com` (then `master`, then jsDelivr) and stores the last good copy in `~/.dsh/agenthub-release-cache.json` as an offline fallback. The GitHub REST API is only a fallback when the index and cache are unavailable. Install tries the Release asset (SHA256 verified), then falls back to the GitHub tag source archive from codeload when the asset download is unavailable; both paths verify the extracted Seed version/contract. `GITHUB_TOKEN`/`GH_TOKEN` takes precedence; otherwise the host reads an existing `github.com` entry from the Git credential helper (non-interactive) for authenticated requests. API release metadata is cached for 5 minutes.
-- Settings: current Hub/Seed/binding summary, Hub path / new-directory field, bind-existing-Seed action, remote ZIP init (GitHub/Gitee/custom URL), GitHub Seed release picker/installer, and DSH plugin release list/download links. Actions call `POST /api/dsh-agenthub/knowledge-action` / `hub-bind` / `hub-init` / `seed-releases` / `seed-install-release` / `plugin-releases`.
+- Settings: current Hub/Seed/binding summary; **切换到已有 Seed** (path + 校验并绑定 in one panel, with an explicit no-file-changes explanation); **安装新 Seed (GitHub Releases)** with official-repo default/reset hint, target directory hint, default-on migration copy preview, version picker and installer; and DSH plugin release list/download links with the same official-repo default/reset hint. Actions call `POST /api/dsh-agenthub/knowledge-action` / `hub-bind` / `seed-releases` / `seed-install-release` / `plugin-releases`.
 - Host routes: `POST /api/dsh-agenthub/{state,validate,card,recall,review,knowledge-action,knowledge-create,knowledge-edit,knowledge-assist,model-options,workspace-bind,turn-kb-state,turn-kb-action,seed-releases,seed-install-release,plugin-releases,bootstrap,hub-state,hub-bind,hub-init}`.
 - The AI editor/optimizer uses the provider/model selected in the `model-options` list (falling back to the provider/model route captured from the most recent `agent/pre-step`). The curator uses the same underlying `ctx.llm.stream`, with a separate editor prompt. AI proposals are advisory and never write files directly.
 - `/agenthub`: `help`, `list`, `context`, `validate [project]`, `recall <keywords>`, `bootstrap <id> [name...]`, `curate`.
@@ -57,7 +57,7 @@ Requires a bound Hub folder (or configured `hubPath`), Python 3 + PyYAML. The pl
 
 ## Not in v0.5
 
-- No Seed upgrade/migration executor (only init/bind/compatibility checks + versioned Release install with optional `projects/` copy); existing non-empty target directories are never overwritten.
+- No in-place Seed upgrade/migration executor; versioned Release install creates a new directory and copies `projects/` by default (old Hub kept). Existing non-empty target directories are never overwritten.
 - No embedding/semantic retrieval or feedback reranking (lexical + threshold only).
 - No review/promote UI for other editors (CLI only); no candidate edit/diff preview.
 - No direct ingestion of already-finished sessions.
@@ -72,7 +72,7 @@ Requires a bound Hub folder (or configured `hubPath`), Python 3 + PyYAML. The pl
 | `pctxPath` | `<hubPath>/tools/pctx/pctx.py` | pctx entry script; derived on binding switch |
 | `officialSeedRepo` | `inner-purity/AgentHub-Seed` | GitHub repo used by the Seed Release picker |
 | `officialPluginRepo` | `inner-purity/dsh-agenthub` | GitHub repo used by the plugin Release picker |
-| `seedSources` | GitHub/Gitee (URL empty) | legacy direct-ZIP sources shown by the init wizard |
+| `seedSources` | GitHub/Gitee (URL empty) | legacy direct-ZIP sources; not shown in Settings and only used by the compatibility `hub-init` route |
 | `python` / `pythonArgs` | `py` / `["-3"]` | Python launcher |
 | `promptInjection` | `true` | per-agent project context section |
 | `tools` | `true` | register the 5 tools |
