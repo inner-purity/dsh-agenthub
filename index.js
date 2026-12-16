@@ -49,7 +49,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.1';
+const PLUGIN_VERSION = '0.5.2';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -139,11 +139,8 @@ async function githubJson(url, timeoutMs = 20000) {
   return await res.json();
 }
 
-async function githubAssetBuffer(asset, timeoutMs = 120000) {
-  if (!asset || (!asset.url && !asset.browser_download_url)) throw new Error('Release 缺少可下载的资产');
-  // Asset API URLs are authenticated and redirect to the object storage; this
-  // works for both public and private repositories when a token is available.
-  const url = asset.url || asset.browser_download_url;
+async function githubDownloadUrl(url, timeoutMs = 120000) {
+  if (!url) throw new Error('缺少下载地址');
   let res;
   try {
     res = await fetch(url, {
@@ -152,10 +149,18 @@ async function githubAssetBuffer(asset, timeoutMs = 120000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    throw new Error(`下载 Release 资产失败：${String(err?.message ?? err)}`);
+    throw new Error(`下载失败：${String(err?.message ?? err)}`);
   }
-  if (!res.ok) throw new Error(`下载 Release 资产失败：HTTP ${res.status} ${res.statusText}`);
+  if (!res.ok) throw new Error(`下载失败：HTTP ${res.status} ${res.statusText}`);
   return Buffer.from(await res.arrayBuffer());
+}
+
+async function githubAssetBuffer(asset, timeoutMs = 120000) {
+  if (!asset || (!asset.url && !asset.browser_download_url)) throw new Error('Release 缺少可下载的资产');
+  // Asset API URLs are authenticated and redirect to the object storage; this
+  // works for both public and private repositories when a token is available.
+  const url = asset.url || asset.browser_download_url;
+  return await githubDownloadUrl(url, timeoutMs);
 }
 
 const releaseListCache = new Map();
@@ -170,6 +175,134 @@ async function githubReleaseList(repoFull) {
   if (!Array.isArray(releases)) throw new Error('GitHub Releases 返回格式异常');
   releaseListCache.set(cacheKey, { at: Date.now(), releases });
   return releases;
+}
+
+// API-free version discovery: both repos keep a static release-index.json in
+// main (updated by the release workflow). raw.githubusercontent.com and the
+// codeload tag archive do not use the GitHub REST API quota.
+function releaseCachePath() {
+  return path.join(dshHomeDir(), 'agenthub-release-cache.json');
+}
+
+function readReleaseCacheData() {
+  try {
+    const p = releaseCachePath();
+    if (!existsSync(p)) return { version: 1, repos: {} };
+    const raw = JSON.parse(readFileSync(p, 'utf8'));
+    return { version: 1, repos: raw && raw.repos && typeof raw.repos === 'object' ? raw.repos : {} };
+  } catch {
+    return { version: 1, repos: {} };
+  }
+}
+
+function storeReleaseIndexCache(kind, repoFull, index, sourceUrl) {
+  try {
+    const data = readReleaseCacheData();
+    data.repos[`${kind}:${repoFull.toLowerCase()}`] = { fetchedAt: new Date().toISOString(), sourceUrl, index };
+    const p = releaseCachePath();
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  } catch { /* cache is best effort only */ }
+}
+
+function readStoredReleaseIndex(kind, repoFull) {
+  return readReleaseCacheData().repos?.[`${kind}:${repoFull.toLowerCase()}`] || null;
+}
+
+async function fetchStaticReleaseIndex(kind, repoInput) {
+  const repo = parseGithubRepo(repoInput);
+  const urls = [
+    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/main/release-index.json`,
+    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/master/release-index.json`,
+    `https://cdn.jsdelivr.net/gh/${repo.owner}/${repo.repo}@main/release-index.json`,
+  ];
+  let lastError = null;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        headers: await githubHeaders({ Accept: 'application/json, text/plain, */*' }),
+        redirect: 'follow', signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      let json;
+      try { json = JSON.parse(text); } catch { throw new Error('release-index.json 不是有效 JSON'); }
+      if (!json || json.kind !== kind || !Array.isArray(json.releases)) throw new Error('release-index.json 格式不正确');
+      storeReleaseIndexCache(kind, repo.full, json, url);
+      return { repo: repo.full, index: json, sourceUrl: url };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw new Error(`读取仓库版本索引 ${repo.full} 失败：${String(lastError?.message ?? lastError)}`);
+}
+
+function resolveSeedIndexEntry(entry, repoFull) {
+  const tag = String(entry?.tag || (entry?.version ? `seed-v${entry.version}` : '')).trim();
+  const version = String(entry?.version || releaseTagVersion(tag, 'seed-v') || '').trim();
+  const asset = String(entry?.asset || (version ? `AgentHub-Seed-${version}.zip` : '')).trim();
+  return {
+    version, tag, asset,
+    contractVersion: Number.isInteger(entry?.contractVersion) ? entry.contractVersion : null,
+    minPluginVersion: entry?.minPluginVersion || null,
+    pctxVersion: entry?.pctxVersion || null,
+    features: Array.isArray(entry?.features) ? entry.features : [],
+    sha256: String(entry?.sha256 || '').toLowerCase(),
+    size: entry?.size ?? null,
+    downloadUrl: entry?.downloadUrl || (tag && asset ? `https://github.com/${repoFull}/releases/download/${tag}/${asset}` : ''),
+    manifestUrl: entry?.manifestUrl || (tag ? `https://github.com/${repoFull}/releases/download/${tag}/seed-release.json` : ''),
+    htmlUrl: entry?.htmlUrl || (tag ? `https://github.com/${repoFull}/releases/tag/${tag}` : ''),
+    sourceArchiveUrl: entry?.sourceArchiveUrl || (tag ? `https://codeload.github.com/${repoFull}/zip/refs/tags/${tag}` : ''),
+    prerelease: Boolean(entry?.prerelease),
+    publishedAt: entry?.publishedAt || null,
+  };
+}
+
+function seedIndexEntryToUi(entry, repoFull) {
+  const e = resolveSeedIndexEntry(entry, repoFull);
+  const compatible = e.contractVersion !== null && e.contractVersion >= MIN_SUPPORTED_CONTRACT && e.contractVersion <= MAX_SUPPORTED_CONTRACT;
+  const reason = compatible ? '' : (e.contractVersion === null
+    ? '版本索引缺少 contractVersion'
+    : (e.contractVersion > MAX_SUPPORTED_CONTRACT
+      ? `Seed 契约 ${e.contractVersion} 需要更新的 DSH 插件（当前支持 ${MIN_SUPPORTED_CONTRACT}..${MAX_SUPPORTED_CONTRACT}）`
+      : `Seed 契约 ${e.contractVersion} 低于本插件最低要求 ${MIN_SUPPORTED_CONTRACT}`));
+  return {
+    tag: e.tag, name: e.tag, version: e.version, prerelease: e.prerelease,
+    publishedAt: e.publishedAt, htmlUrl: e.htmlUrl, draft: false,
+    contractVersion: e.contractVersion, pctxVersion: e.pctxVersion, minPluginVersion: e.minPluginVersion,
+    features: e.features, assetName: e.asset, downloadUrl: e.downloadUrl,
+    sourceArchiveUrl: e.sourceArchiveUrl, size: e.size, sha256: e.sha256,
+    compatible, reason, manifestAvailable: e.contractVersion !== null,
+  };
+}
+
+function resolvePluginIndexEntry(entry, repoFull) {
+  const tag = String(entry?.tag || (entry?.version ? `dsh-v${entry.version}` : '')).trim();
+  const version = String(entry?.version || releaseTagVersion(tag, 'dsh-v') || '').trim();
+  const asset = String(entry?.asset || (version ? `dsh-agenthub-${version}.zip` : '')).trim();
+  let contracts = Array.isArray(entry?.supportedContracts) ? entry.supportedContracts.filter(Number.isInteger) : [];
+  if (contracts.length === 0) contracts = Array.from({ length: MAX_SUPPORTED_CONTRACT - MIN_SUPPORTED_CONTRACT + 1 }, (_, i) => MIN_SUPPORTED_CONTRACT + i);
+  return {
+    version, tag, asset, supportedContracts: contracts,
+    sha256: String(entry?.sha256 || '').toLowerCase(), size: entry?.size ?? null,
+    downloadUrl: entry?.downloadUrl || (tag && asset ? `https://github.com/${repoFull}/releases/download/${tag}/${asset}` : ''),
+    htmlUrl: entry?.htmlUrl || (tag ? `https://github.com/${repoFull}/releases/tag/${tag}` : ''),
+    sourceArchiveUrl: entry?.sourceArchiveUrl || (tag ? `https://codeload.github.com/${repoFull}/zip/refs/tags/${tag}` : ''),
+    prerelease: Boolean(entry?.prerelease), publishedAt: entry?.publishedAt || null,
+  };
+}
+
+function pluginIndexEntryToUi(entry, repoFull, boundContract) {
+  const e = resolvePluginIndexEntry(entry, repoFull);
+  return {
+    tag: e.tag, name: e.tag, version: e.version, pluginVersion: e.version, prerelease: e.prerelease,
+    publishedAt: e.publishedAt, htmlUrl: e.htmlUrl, draft: false,
+    supportedContracts: e.supportedContracts,
+    compatibleWithBoundContract: boundContract === null ? null : e.supportedContracts.includes(boundContract),
+    currentContractVersion: boundContract,
+    assetName: e.asset, downloadUrl: e.downloadUrl, size: e.size, sha256: e.sha256,
+    manifestAvailable: true,
+  };
 }
 
 async function readReleaseManifest(release, assetName) {
@@ -1706,20 +1839,55 @@ async function hostHubInit(config, body) {
   }
 }
 
-async function hostSeedInstallRelease(config, body) {
-  const repo = parseGithubRepo(String(body?.repo ?? '').trim() || config.officialSeedRepo);
-  const tag = String(body?.tag ?? '').trim();
-  if (!tag) throw new Error('请选择要安装的 Seed Release 版本');
+async function resolveSeedRecordForInstall(repo, tag) {
+  let indexErr = null;
+  try {
+    const idx = await fetchStaticReleaseIndex('seed', repo.full);
+    const entry = idx.index.releases?.find((r) => r && r.tag === tag);
+    if (entry) return { entry: resolveSeedIndexEntry(entry, repo.full), source: 'index' };
+    indexErr = new Error('静态版本索引中没有该 tag');
+  } catch (err) {
+    indexErr = err;
+  }
+  const cached = readStoredReleaseIndex('seed', repo.full);
+  const cachedEntry = cached?.index?.releases?.find((r) => r && r.tag === tag);
+  if (cachedEntry) return { entry: resolveSeedIndexEntry(cachedEntry, repo.full), source: 'cache' };
+
+  // API fallback: only used when the static index is unavailable AND no cache
+  // exists. It is not on the normal path anymore.
   let release;
   try {
     release = await githubJson(`https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/tags/${encodeURIComponent(tag)}`);
   } catch (err) {
-    throw new Error(`读取 Seed Release ${repo.full}@${tag} 失败：${String(err?.message ?? err)}`);
+    throw new Error(`读取 Seed 版本 ${repo.full}@${tag} 失败：版本索引(${String(indexErr?.message ?? indexErr)})；GitHub API(${String(err?.message ?? err)})`);
   }
   if (!release || release.draft) throw new Error('目标 Seed Release 不存在或仍是 draft');
   const { manifest } = await readReleaseManifest(release, 'seed-release.json');
   if (!manifest) throw new Error('Release 缺少 seed-release.json，无法校验兼容性和完整性');
-  const contract = Number.isInteger(manifest.contractVersion) ? manifest.contractVersion : null;
+  const version = String(manifest.seedVersion || releaseTagVersion(tag, 'seed-v') || '').trim();
+  const assetName = String(manifest.asset || `AgentHub-Seed-${version}.zip`).trim();
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const asset = assets.find((a) => a.name === assetName);
+  if (!version || !asset) throw new Error('Release 元数据或资产不完整');
+  return {
+    source: 'github-api',
+    entry: resolveSeedIndexEntry({
+      version, tag, contractVersion: manifest.contractVersion, minPluginVersion: manifest.minPluginVersion,
+      pctxVersion: manifest.pctxVersion, features: manifest.features, asset: assetName,
+      sha256: manifest.sha256, size: manifest.size, downloadUrl: asset.browser_download_url || '',
+      htmlUrl: release.html_url || '', sourceArchiveUrl: `https://codeload.github.com/${repo.full}/zip/refs/tags/${tag}`,
+      prerelease: Boolean(release.prerelease), publishedAt: release.published_at || null,
+    }, repo.full),
+  };
+}
+
+async function hostSeedInstallRelease(config, body) {
+  const repo = parseGithubRepo(String(body?.repo ?? '').trim() || config.officialSeedRepo);
+  const tag = String(body?.tag ?? '').trim();
+  if (!tag) throw new Error('请选择要安装的 Seed Release 版本');
+  const record = await resolveSeedRecordForInstall(repo, tag);
+  const entry = record.entry;
+  const contract = Number.isInteger(entry.contractVersion) ? entry.contractVersion : null;
   if (contract === null) throw new Error('Release 元数据缺少 contractVersion，无法判断兼容性');
   if (contract > MAX_SUPPORTED_CONTRACT) {
     throw new Error(`Seed 契约 ${contract} 超出当前插件支持范围（${MIN_SUPPORTED_CONTRACT}..${MAX_SUPPORTED_CONTRACT}）。请先升级 dsh-agenthub 插件。`);
@@ -1727,16 +1895,13 @@ async function hostSeedInstallRelease(config, body) {
   if (contract < MIN_SUPPORTED_CONTRACT) {
     throw new Error(`Seed 契约 ${contract} 低于当前插件最低要求 ${MIN_SUPPORTED_CONTRACT}，请选择更新的 Seed Release。`);
   }
-  const version = String(manifest.seedVersion || releaseTagVersion(tag, 'seed-v') || '').trim();
+  const version = entry.version;
   if (!version) throw new Error('Release 元数据缺少 seedVersion');
-  if (manifest.releaseTag && manifest.releaseTag !== tag) {
-    throw new Error(`Release 元数据 releaseTag=${manifest.releaseTag} 与所选 tag ${tag} 不一致`);
+  if (entry.tag !== tag) {
+    throw new Error(`Release tag ${entry.tag} 与所选 tag ${tag} 不一致`);
   }
-  const assetName = String(manifest.asset || `AgentHub-Seed-${version}.zip`).trim();
-  const assets = Array.isArray(release.assets) ? release.assets : [];
-  const asset = assets.find((a) => a.name === assetName);
-  if (!asset) throw new Error(`Release 中找不到资产 ${assetName}`);
-  const expectedSha = String(manifest.sha256 || '').trim().toLowerCase();
+  const assetName = entry.asset || `AgentHub-Seed-${version}.zip`;
+  const expectedSha = String(entry.sha256 || '').trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expectedSha)) throw new Error('Release 元数据缺少有效的 sha256');
 
   const targetRaw = String(body?.targetPath ?? '').trim();
@@ -1753,11 +1918,33 @@ async function hostSeedInstallRelease(config, body) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'agenthub-release-'));
   let createdTarget = false;
   try {
-    const buf = await githubAssetBuffer(asset, 300000);
-    const actualSha = sha256Bytes(buf);
-    if (actualSha !== expectedSha) throw new Error(`下载的 Seed 校验失败：sha256 ${actualSha} != 期望 ${expectedSha}`);
+    let archiveBuf = null;
+    let archiveSha = '';
+    let installSource = '';
+    let assetError = '';
+    try {
+      if (!entry.downloadUrl) throw new Error('缺少 Release 资产下载地址');
+      const buf = await githubDownloadUrl(entry.downloadUrl, 300000);
+      const got = sha256Bytes(buf);
+      if (got !== expectedSha) throw new Error(`下载的 Seed 校验失败：sha256 ${got} != 期望 ${expectedSha}`);
+      archiveBuf = buf; archiveSha = got; installSource = 'release-asset';
+    } catch (err) {
+      const message = String(err?.message ?? err);
+      if (message.includes('校验失败')) throw err;
+      assetError = message;
+    }
+    if (!archiveBuf) {
+      try {
+        if (!entry.sourceArchiveUrl) throw new Error('缺少源码归档地址');
+        archiveBuf = await githubDownloadUrl(entry.sourceArchiveUrl, 300000);
+        archiveSha = sha256Bytes(archiveBuf);
+        installSource = 'tag-archive';
+      } catch (err) {
+        throw new Error(`下载 Seed 失败：Release 资产(${assetError || '不可用'})；Git tag 源码归档(${String(err?.message ?? err)})`);
+      }
+    }
     const zipPath = path.join(tmp, 'seed.zip');
-    await fs.writeFile(zipPath, buf);
+    await fs.writeFile(zipPath, archiveBuf);
     const extractDir = path.join(tmp, 'extract');
     await fs.mkdir(extractDir, { recursive: true });
     await extractZip(zipPath, extractDir);
@@ -1783,10 +1970,15 @@ async function hostSeedInstallRelease(config, body) {
     const info = await hostHubInfo(configForHub(config, target));
     if (!info.initialized) throw new Error(info.message || '下载内容不是有效的 AgentHub Seed');
     if (!info.compatible) throw new Error(info.message || 'Seed 版本与当前插件不兼容');
+    if (String(info.seedVersion || '') !== version) {
+      throw new Error(`安装内容版本 ${info.seedVersion || '未知'} 与目标版本 ${version} 不一致`);
+    }
     const boundAt = new Date().toISOString();
     const releaseMeta = {
-      repo: repo.full, tag, version, asset: assetName, sha256: actualSha,
-      publishedAt: release.published_at || null, htmlUrl: release.html_url || null,
+      repo: repo.full, tag, version, asset: assetName, sha256: archiveSha,
+      releaseAssetSha256: expectedSha, installSource,
+      publishedAt: entry.publishedAt || null, htmlUrl: entry.htmlUrl || null,
+      resolvedFrom: record.source,
     };
     writeHubBinding({
       hubPath: target, source: 'github-release',
@@ -1811,27 +2003,76 @@ async function hostSeedInstallRelease(config, body) {
 
 async function hostSeedReleases(config, body) {
   const repoInput = String(body?.repo ?? '').trim() || config.officialSeedRepo;
-  const result = await listSeedReleases(config, repoInput);
-  return {
-    ok: true,
-    repo: result.repo,
-    official: result.repo.toLowerCase() === String(config.officialSeedRepo).toLowerCase(),
+  const repo = parseGithubRepo(repoInput);
+  const base = {
+    ok: true, repo: repo.full,
+    official: repo.full.toLowerCase() === String(config.officialSeedRepo).toLowerCase(),
     pluginVersion: PLUGIN_VERSION,
     supportedContract: { min: MIN_SUPPORTED_CONTRACT, max: MAX_SUPPORTED_CONTRACT },
-    releases: result.releases,
   };
+  let indexError = null;
+  try {
+    const idx = await fetchStaticReleaseIndex('seed', repo.full);
+    return {
+      ...base, source: 'index', releases: idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full)),
+    };
+  } catch (err) {
+    indexError = err;
+  }
+  let apiError = null;
+  try {
+    const result = await listSeedReleases(config, repo.full);
+    return { ...base, source: 'github-api', releases: result.releases };
+  } catch (err) {
+    apiError = err;
+  }
+  const cached = readStoredReleaseIndex('seed', repo.full);
+  if (cached?.index && Array.isArray(cached.index.releases)) {
+    return {
+      ...base, source: 'cache', cacheSavedAt: cached.fetchedAt || null,
+      warning: `仓库版本索引与 GitHub API 均不可用；显示本地缓存（${cached.fetchedAt || '时间未知'}）`,
+      releases: cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full)),
+    };
+  }
+  throw new Error(`读取 Seed 版本失败：版本索引(${String(indexError?.message ?? indexError)})；GitHub API(${String(apiError?.message ?? apiError)})`);
 }
 
 async function hostPluginReleases(config, body) {
   const repoInput = String(body?.repo ?? '').trim() || config.officialPluginRepo;
-  const result = await listPluginReleases(config, repoInput);
-  return {
-    ok: true,
-    repo: result.repo,
-    official: result.repo.toLowerCase() === String(config.officialPluginRepo).toLowerCase(),
+  const repo = parseGithubRepo(repoInput);
+  const base = {
+    ok: true, repo: repo.full,
+    official: repo.full.toLowerCase() === String(config.officialPluginRepo).toLowerCase(),
     pluginVersion: PLUGIN_VERSION,
-    releases: result.releases,
   };
+  const hub = await hostHubInfo(config).catch(() => null);
+  const boundContract = Number.isInteger(hub?.contractVersion) ? hub.contractVersion : null;
+  let indexError = null;
+  try {
+    const idx = await fetchStaticReleaseIndex('plugin', repo.full);
+    return {
+      ...base, source: 'index',
+      releases: idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract)),
+    };
+  } catch (err) {
+    indexError = err;
+  }
+  let apiError = null;
+  try {
+    const result = await listPluginReleases(config, repo.full);
+    return { ...base, source: 'github-api', releases: result.releases };
+  } catch (err) {
+    apiError = err;
+  }
+  const cached = readStoredReleaseIndex('plugin', repo.full);
+  if (cached?.index && Array.isArray(cached.index.releases)) {
+    return {
+      ...base, source: 'cache', cacheSavedAt: cached.fetchedAt || null,
+      warning: `仓库版本索引与 GitHub API 均不可用；显示本地缓存（${cached.fetchedAt || '时间未知'}）`,
+      releases: cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract)),
+    };
+  }
+  throw new Error(`读取插件版本失败：版本索引(${String(indexError?.message ?? indexError)})；GitHub API(${String(apiError?.message ?? apiError)})`);
 }
 
 async function hostState(config, cwd) {
