@@ -53,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.7';
+const PLUGIN_VERSION = '0.5.8';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -352,18 +352,100 @@ function readStoredReleaseIndex(kind, repoFull) {
   return readReleaseCacheData().repos?.[`${kind}:${repoFull.toLowerCase()}`] || null;
 }
 
+function gitHeadSha(repo, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value || '');
+    };
+    try {
+      const child = execFile('git', ['ls-remote', '--heads', `https://github.com/${repo.full}.git`], {
+        timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024, encoding: 'utf8',
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      }, (error, stdout) => {
+        if (error) { finish(''); return; }
+        let main = '';
+        let master = '';
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 2 && parts[1] === 'refs/heads/main') main = parts[0];
+          else if (parts.length >= 2 && parts[1] === 'refs/heads/master') master = parts[0];
+        }
+        finish(main || master);
+      });
+      child.on('error', () => finish(''));
+    } catch {
+      finish('');
+    }
+  });
+}
+
+function parseReleaseIndexText(kind, text) {
+  let json;
+  try { json = JSON.parse(text); } catch { throw new Error('release-index.json 不是有效 JSON'); }
+  if (!json || json.kind !== kind || !Array.isArray(json.releases)) throw new Error('release-index.json 格式不正确');
+  return json;
+}
+
+async function fetchGithubApiIndex(kind, repo) {
+  let lastError = null;
+  for (const ref of ['main', 'master']) {
+    try {
+      const res = await githubJson(`https://api.github.com/repos/${repo.owner}/${repo.repo}/contents/release-index.json?ref=${ref}`, 20000);
+      if (!res || res.type !== 'file' || typeof res.content !== 'string') throw new Error(`GitHub Contents API 未返回 release-index.json（${ref}）`);
+      const text = Buffer.from(res.content.replace(/\s+/g, ''), 'base64').toString('utf8');
+      return { json: parseReleaseIndexText(kind, text), url: res.html_url || `GitHub Contents API (${ref})` };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error('GitHub Contents API 读取 release-index.json 失败');
+}
+
 async function fetchStaticReleaseIndex(kind, repoInput) {
   const repo = parseGithubRepo(repoInput);
-  // raw.githubusercontent.com is CDN-cached by branch for several minutes.
-  // An explicit refresh must not accept that stale branch snapshot; a unique
-  // query plus no-cache headers bypasses the CDN for the version list.
+  // raw.githubusercontent.com is CDN-cached by branch for several minutes;
+  // query strings alone do NOT reliably bypass it. Resolve the current commit
+  // through the Git protocol and read the commit-addressed raw file instead.
+  // If git is unavailable/offline, use the GitHub Contents API (fresh), and
+  // only then fall back to the CDN branch URL.
   const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  let lastError = null;
+  const headSha = await gitHeadSha(repo);
+  if (headSha) {
+    try {
+      const url = `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/${headSha}/release-index.json`;
+      const res = await fetch(url, {
+        headers: await githubHeaders({
+          Accept: 'application/json, text/plain, */*',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
+        }),
+        cache: 'no-store',
+        redirect: 'follow', signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = parseReleaseIndexText(kind, await res.text());
+      storeReleaseIndexCache(kind, repo.full, json, url);
+      return { repo: repo.full, index: json, sourceUrl: url };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  try {
+    const api = await fetchGithubApiIndex(kind, repo);
+    storeReleaseIndexCache(kind, repo.full, api.json, api.url);
+    return { repo: repo.full, index: api.json, sourceUrl: api.url };
+  } catch (err) {
+    lastError = lastError || err;
+  }
   const urls = [
     `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/main/release-index.json?ts=${stamp}`,
     `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/master/release-index.json?ts=${stamp}`,
     `https://cdn.jsdelivr.net/gh/${repo.owner}/${repo.repo}@main/release-index.json?ts=${stamp}`,
   ];
-  let lastError = null;
   for (const url of urls) {
     try {
       const res = await fetch(url, {
@@ -376,10 +458,7 @@ async function fetchStaticReleaseIndex(kind, repoInput) {
         redirect: 'follow', signal: AbortSignal.timeout(20000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      let json;
-      try { json = JSON.parse(text); } catch { throw new Error('release-index.json 不是有效 JSON'); }
-      if (!json || json.kind !== kind || !Array.isArray(json.releases)) throw new Error('release-index.json 格式不正确');
+      const json = parseReleaseIndexText(kind, await res.text());
       storeReleaseIndexCache(kind, repo.full, json, url);
       return { repo: repo.full, index: json, sourceUrl: url };
     } catch (err) {
