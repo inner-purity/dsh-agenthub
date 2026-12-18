@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-agenthub",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "description": "AgentHub bridge for DeepSeek Harness: dynamic Hub binding, Seed initialization and version compatibility, project context, verified-only auto recall, LLM curation, knowledge review and agenthub tools.",

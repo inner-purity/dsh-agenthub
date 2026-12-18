@@ -583,7 +583,11 @@ window.__ModuleLoader__.load({
       const hubStatusLabel = !hub ? ''
         : (hub.compat === 'ok' ? `Seed v${hub.seedVersion || '?'} · 契约 ${hub.contractVersion ?? '?'}`
           : (hub.compat === 'legacy' || hub.compat === 'legacy_capabilities_missing' ? '旧版 Seed · 兼容模式'
-            : (hub.compat === 'uninitialized' ? '未初始化 / 未找到有效 Hub' : '版本不兼容')));
+            : (hub.compat === 'uninitialized' ? '未初始化 / 未找到有效 Hub'
+              : (hub.compat === 'runtime_error' || hub.compat === 'pctx_error' ? '运行环境异常'
+                : (hub.compat === 'invalid_seed' ? 'Seed 配置有误'
+                  : (hub.compat === 'plugin_too_old' ? 'Seed 版本过新'
+                    : (hub.compat === 'seed_too_old' ? 'Seed 版本过旧' : '版本不兼容')))))));
       const hubStatusTone = hub && hub.compatible ? (hub.compat === 'ok' ? 'ok' : 'warn') : 'warn';
 
       function refresh() {
@@ -1527,19 +1531,23 @@ window.__ModuleLoader__.load({
               ? e('div', { className: 'ah-kv', style: { marginTop: 8 } },
                 e('div', { className: 'ah-kv-row wide' }, e('span', { className: 'ah-label' }, 'Hub 路径'), e('span', { className: 'ah-code' }, hub.hubPath)),
                 e('div', { className: 'ah-kv-row' }, e('span', { className: 'ah-label' }, 'Seed'), e('span', { className: 'ah-muted' }, `${hub.seedVersion || '未声明版本'} · 契约 ${hub.contractVersion ?? '—'} · pctx ${hub.pctxVersion || '—'}`)),
+                hub.runtime ? e('div', { className: 'ah-kv-row wide' }, e('span', { className: 'ah-label' }, '运行环境'), e('span', { className: 'ah-muted' }, hub.runtime.ok
+                  ? `${hub.runtime.label || '自动探测'} · Python ${hub.runtime.version || '?'} · PyYAML ${hub.runtime.yamlVersion || '?'} · ${hub.runtime.python || ''}`
+                  : `未就绪：${hub.runtime.message || '未找到可用的 Python 3 + PyYAML'}`)) : null,
                 e('div', { className: 'ah-kv-row' }, e('span', { className: 'ah-label' }, '绑定来源'), e('span', { className: 'ah-muted' }, `${bindingSourceLabel(hub.binding?.source || 'config')}${hub.binding?.boundAt ? ' · ' + hub.binding.boundAt : ''}`)),
                 e('div', { className: 'ah-kv-row wide' }, e('span', { className: 'ah-label' }, '绑定文件'), e('span', { className: 'ah-code' }, hub.binding?.path || '~/.dsh/agenthub.json')),
                 hub.binding?.release ? e('div', { className: 'ah-kv-row wide' }, e('span', { className: 'ah-label' }, '发布版本'), e('span', { className: 'ah-code' }, `${hub.binding.release.repo}@${hub.binding.release.tag} · ${hub.binding.release.asset}`)) : null,
               )
               : renderSpinner('正在读取 Hub 状态…'),
             hub?.envOverride ? e('div', { className: 'ah-msg', 'data-tone': 'error', style: { marginTop: 12 } }, '当前环境变量 AGENTHUB_HOME 优先于绑定文件；要让页面里的绑定生效，请移除该环境变量。') : null,
+            hub?.binding?.stalePath ? e('p', { className: 'ah-note' }, `绑定文件里的旧路径当前不存在：${hub.binding.stalePath}。可能来自另一台设备；已临时使用配置里的 Hub 路径。请用下方“校验并绑定”重新保存本机路径。`) : null,
           ),
           e('section', { className: 'ah-panel' },
             e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, '切换到已有 Seed')),
             e('p', { className: 'ah-note', style: { marginBottom: 10 } }, '如果你已经下载或 clone 了 Seed，把它作为当前 Hub 使用。下方路径就是“校验并绑定”的输入对象。'),
             e('label', { className: 'ah-label' }, '已有 Seed 根目录'),
             e('div', { className: 'ah-form-row', style: { marginTop: 6 } },
-              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: hubPathInput, placeholder: '例如 D:/AgentHub（目录内应有 seed.json、hub.yaml）', onChange: (ev) => setHubPathInput(ev.target.value) }),
+              e('input', { className: 'ah-input', style: { flex: 1, minWidth: 280 }, value: hubPathInput, placeholder: '已有 Seed 根目录的完整路径（目录内应有 seed.json、hub.yaml）', onChange: (ev) => setHubPathInput(ev.target.value) }),
               e('button', { className: 'ah-btn', 'data-tone': 'primary', onClick: doBindHub, disabled: busy !== '' || !hubPathInput.trim() }, busy === 'hub-bind' ? '校验中…' : '校验并绑定'),
             ),
             e('p', { className: 'ah-note' }, '点击“校验并绑定”只做三件事：校验该目录是有效 Seed 且契约兼容 → 把 hubPath 写入绑定文件 → 切换当前 Hub。它不会下载、复制、移动或删除任何文件，也不会改动旧 Hub 的 projects/。'),
@@ -1660,7 +1668,7 @@ window.__ModuleLoader__.load({
                   className: 'ah-select',
                   value: cwd,
                   onChange: (ev) => { setCwd(ev.target.value); setError(''); setNotice(''); },
-                  ...(workspacePaths.length > 0 ? {} : { placeholder: 'D:/path/to/repo' }),
+                  ...(workspacePaths.length > 0 ? {} : { placeholder: '工作区目录路径' }),
                 },
                 ...(workspacePaths.length > 0
                   ? workspacePaths.map((w) => e('option', { value: w.path, key: w.path }, w.label && w.label !== w.path ? `${w.label} — ${w.path}` : w.path))

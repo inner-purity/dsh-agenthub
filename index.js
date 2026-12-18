@@ -11,10 +11,14 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync,
+  renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 
 export const name = 'dsh-agenthub';
 export const inject = ['tools'];
@@ -22,8 +26,8 @@ export const inject = ['tools'];
 const DEFAULT_HUB_PATH = path.join(os.homedir(), 'Documents', 'AgentHub').replace(/\\/g, '/');
 const DEFAULTS = {
   hubPath: DEFAULT_HUB_PATH,
-  python: 'py',
-  pythonArgs: ['-3'],
+  python: '',
+  pythonArgs: [],
   promptInjection: true,
   tools: true,
   maxRecall: 8,
@@ -49,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.3';
+const PLUGIN_VERSION = '0.5.4';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -76,6 +80,111 @@ function parseGithubRepo(value) {
 
 function sha256Bytes(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
+}
+
+// ---------------------------------------------------------------------------
+// Cross-device safety helpers: small, atomic sidecar writes and bounded logs.
+// Logs never include full prompts or knowledge bodies; token-like values are
+// redacted defensively in case an error string contains credentials.
+// ---------------------------------------------------------------------------
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+function redactSensitive(value) {
+  let s = String(value ?? '');
+  s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, '***');
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '***');
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1***');
+  s = s.replace(/((?:token|password|passwd|secret|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1***');
+  return s;
+}
+
+function sanitizeLogField(value, max = 1600) {
+  let s = redactSensitive(String(value ?? ''));
+  const home = os.homedir();
+  if (home) {
+    for (const variant of new Set([home, home.replace(/\\/g, '/')])) s = s.split(variant).join('~');
+  }
+  return s.replace(/\s*\r?\n\s*/g, ' | ').slice(0, max);
+}
+
+function pluginLogPath() {
+  return path.join(dshHomeDir(), 'agenthub.log');
+}
+
+function appendPluginLog(level, event, detail = '') {
+  try {
+    const p = pluginLogPath();
+    mkdirSync(path.dirname(p), { recursive: true });
+    try {
+      if (statSync(p).size > LOG_MAX_BYTES) {
+        const old = `${p}.1`;
+        try { unlinkSync(old); } catch { /* no previous rotated log */ }
+        try { renameSync(p, old); } catch { /* rotation is best effort */ }
+      }
+    } catch { /* first log line / stat unavailable */ }
+    const line = `[${new Date().toISOString()}] [${String(level || 'info').toUpperCase()}] ${sanitizeLogField(event, 120)}${detail ? ' · ' + sanitizeLogField(detail) : ''}\n`;
+    appendFileSync(p, line, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Logging must never break a tool call or the plugin apply phase.
+  }
+}
+
+function atomicWriteTextSync(filePath, text, { backup = false, mode = 0o600 } = {}) {
+  const p = String(filePath || '');
+  if (!p) throw new Error('写入路径为空');
+  mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmp, text, { encoding: 'utf8', mode });
+    if (backup && existsSync(p)) {
+      try { copyFileSync(p, `${p}.bak`); } catch { /* keep the last good backup if possible */ }
+    }
+    try {
+      renameSync(tmp, p);
+    } catch (err) {
+      // Windows may briefly deny rename over an open/antivirus-scanned file.
+      // Keep the backup created above and fall back to an in-place write.
+      if (process.platform === 'win32' && ['EPERM', 'EACCES', 'EEXIST'].includes(err?.code)) {
+        writeFileSync(p, text, { encoding: 'utf8', mode });
+        try { unlinkSync(tmp); } catch { /* temp cleanup is best effort */ }
+      } else {
+        throw err;
+      }
+    }
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* temp cleanup is best effort */ }
+    throw err;
+  }
+}
+
+function writeJsonFileAtomicSync(filePath, value, { backup = true } = {}) {
+  let backupExisting = false;
+  if (backup && existsSync(filePath)) {
+    try { readJsonFileSync(filePath); backupExisting = true; } catch { backupExisting = false; }
+  }
+  atomicWriteTextSync(filePath, `${JSON.stringify(value, null, 2)}\n`, { backup: backupExisting });
+}
+
+function readJsonFileSync(filePath) {
+  let text = readFileSync(filePath, 'utf8');
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  return JSON.parse(text);
+}
+
+function readJsonFileWithBackupSync(filePath) {
+  try {
+    return readJsonFileSync(filePath);
+  } catch (err) {
+    const bak = `${filePath}.bak`;
+    if (existsSync(bak)) {
+      try {
+        const recovered = readJsonFileSync(bak);
+        appendPluginLog('warn', 'sidecar recovered from backup', path.basename(filePath));
+        return recovered;
+      } catch { /* fall through to original error */ }
+    }
+    throw err;
+  }
 }
 
 let githubCredentialCache = { at: 0, token: '' };
@@ -188,7 +297,7 @@ function readReleaseCacheData() {
   try {
     const p = releaseCachePath();
     if (!existsSync(p)) return { version: 1, repos: {} };
-    const raw = JSON.parse(readFileSync(p, 'utf8'));
+    const raw = readJsonFileWithBackupSync(p);
     return { version: 1, repos: raw && raw.repos && typeof raw.repos === 'object' ? raw.repos : {} };
   } catch {
     return { version: 1, repos: {} };
@@ -199,9 +308,7 @@ function storeReleaseIndexCache(kind, repoFull, index, sourceUrl) {
   try {
     const data = readReleaseCacheData();
     data.repos[`${kind}:${repoFull.toLowerCase()}`] = { fetchedAt: new Date().toISOString(), sourceUrl, index };
-    const p = releaseCachePath();
-    mkdirSync(path.dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+    writeJsonFileAtomicSync(releaseCachePath(), data, { backup: false });
   } catch { /* cache is best effort only */ }
 }
 
@@ -434,16 +541,24 @@ function hubBindingPath() {
 }
 
 function normalizeHubPath(value) {
-  const raw = String(value || '').trim();
+  let raw = String(value || '').trim();
   if (!raw) return '';
+  if (raw === '~') raw = os.homedir();
+  else if (/^~[\\/]/.test(raw)) raw = path.join(os.homedir(), raw.slice(2));
   return path.resolve(raw).replace(/\\/g, '/');
+}
+
+function pathIdentityKey(value) {
+  const normalized = normalizeHubPath(value);
+  if (!normalized) return '';
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 function readHubBinding() {
   try {
     const p = hubBindingPath();
     if (!existsSync(p)) return null;
-    const data = JSON.parse(readFileSync(p, 'utf8'));
+    const data = readJsonFileWithBackupSync(p);
     return data && typeof data === 'object' ? data : null;
   } catch {
     return null;
@@ -452,29 +567,28 @@ function readHubBinding() {
 
 function writeHubBinding(data) {
   const p = hubBindingPath();
-  mkdirSync(path.dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  writeJsonFileAtomicSync(p, data, { backup: true });
   return p;
 }
 
 // Explicit DSH workspace (a directory path) -> AgentHub project alias. This is
 // deliberately kept in the profile, not in the Seed: project.yaml.root remains
 // the canonical location, and a manual alias is reversible and never mutates
-// knowledge/project files. Keys are normalized lower-case paths scoped by Hub.
+// knowledge/project files. Keys are normalized paths scoped by Hub; only
+// Windows paths are case-folded so Linux/macOS case-sensitive paths stay distinct.
 function workspaceBindingsPath() {
   return path.join(dshHomeDir(), 'agenthub-workspaces.json');
 }
 
 function workspacePathKey(value) {
-  const normalized = normalizeHubPath(value);
-  return normalized ? normalized.toLowerCase() : '';
+  return pathIdentityKey(value);
 }
 
 function readWorkspaceBindings() {
   try {
     const p = workspaceBindingsPath();
     if (!existsSync(p)) return { version: 1, hubs: {} };
-    const data = JSON.parse(readFileSync(p, 'utf8'));
+    const data = readJsonFileWithBackupSync(p);
     return { version: 1, hubs: data && typeof data.hubs === 'object' && !Array.isArray(data.hubs) ? data.hubs : {} };
   } catch {
     return { version: 1, hubs: {} };
@@ -483,8 +597,7 @@ function readWorkspaceBindings() {
 
 function writeWorkspaceBindings(data) {
   const p = workspaceBindingsPath();
-  mkdirSync(path.dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify({ version: 1, hubs: data?.hubs || {} }, null, 2), 'utf8');
+  writeJsonFileAtomicSync(p, { version: 1, hubs: data?.hubs || {} }, { backup: true });
   return p;
 }
 
@@ -492,7 +605,7 @@ function writeWorkspaceBindings(data) {
 function readWorkspaceProjectBinding(config, cwd) {
   const ckey = workspacePathKey(cwd);
   if (!ckey) return '';
-  const hubKey = normalizeHubPath(config.hubPath).toLowerCase();
+  const hubKey = pathIdentityKey(config.hubPath);
   const map = readWorkspaceBindings().hubs?.[hubKey];
   if (!map || typeof map !== 'object') return '';
   let best = '';
@@ -511,7 +624,7 @@ function readWorkspaceProjectBinding(config, cwd) {
 function writeWorkspaceProjectBinding(config, cwd, projectId) {
   const key = workspacePathKey(cwd);
   if (!key) throw new Error('workspace cwd 不能为空');
-  const hubKey = normalizeHubPath(config.hubPath).toLowerCase();
+  const hubKey = pathIdentityKey(config.hubPath);
   const data = readWorkspaceBindings();
   if (!data.hubs[hubKey] || typeof data.hubs[hubKey] !== 'object') data.hubs[hubKey] = {};
   if (projectId) data.hubs[hubKey][key] = String(projectId);
@@ -535,7 +648,7 @@ function readSessionKbData() {
   try {
     const p = sessionKbPath();
     if (!existsSync(p)) return { version: 1, sessions: {} };
-    const raw = JSON.parse(readFileSync(p, 'utf8'));
+    const raw = readJsonFileWithBackupSync(p);
     const sessions = raw && raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)
       ? raw.sessions : {};
     return { version: 1, sessions };
@@ -546,8 +659,7 @@ function readSessionKbData() {
 
 function writeSessionKbData(data) {
   const p = sessionKbPath();
-  mkdirSync(path.dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify({ version: 1, sessions: data?.sessions || {} }, null, 2), 'utf8');
+  writeJsonFileAtomicSync(p, { version: 1, sessions: data?.sessions || {} }, { backup: true });
   return p;
 }
 
@@ -610,8 +722,7 @@ function turnKbState(sessionId, turn) {
 
 async function writeCurationRecord(config, project, rec) {
   const qdir = path.join(config.hubPath, 'projects', project, 'cache', 'curation-queue');
-  await fs.mkdir(qdir, { recursive: true });
-  await fs.writeFile(path.join(qdir, `${rec.id}.json`), JSON.stringify(rec, null, 2), 'utf8');
+  atomicWriteTextSync(path.join(qdir, `${rec.id}.json`), `${JSON.stringify(rec, null, 2)}\n`, { backup: false });
 }
 
 async function hostTurnKbAction(ctx, config, body) {
@@ -671,16 +782,26 @@ function applyHubBinding(config) {
   const initial = normalizeHubPath(config.hubPath);
   const binding = readHubBinding();
   const env = process.env.AGENTHUB_HOME;
-  const chosen = normalizeHubPath(env && env.trim() ? env : (binding?.hubPath || initial));
+  const envHub = normalizeHubPath(env && env.trim() ? env : '');
+  const bindingHub = normalizeHubPath(binding?.hubPath || '');
+  let chosen = envHub || bindingHub || initial;
+  let staleBindingPath = '';
+  if (!envHub && bindingHub && !existsSync(bindingHub)) {
+    staleBindingPath = bindingHub;
+    if (initial && existsSync(initial) && pathIdentityKey(initial) !== pathIdentityKey(bindingHub)) chosen = initial;
+  }
   if (chosen) {
-    if (chosen !== initial) config.pctxPath = path.join(chosen, 'tools', 'pctx', 'pctx.py');
+    if (pathIdentityKey(chosen) !== pathIdentityKey(initial) || !config.pctxPath || !existsSync(config.pctxPath)) {
+      config.pctxPath = path.join(chosen, 'tools', 'pctx', 'pctx.py');
+    }
     config.hubPath = chosen;
   }
   config.binding = {
     path: hubBindingPath(),
-    source: env ? 'env:AGENTHUB_HOME' : (binding ? 'file' : 'config'),
+    source: envHub ? 'env:AGENTHUB_HOME' : (binding ? 'file' : 'config'),
     boundAt: binding?.boundAt || null,
     release: binding?.release || null,
+    stalePath: staleBindingPath || null,
   };
   return config.hubPath;
 }
@@ -697,16 +818,14 @@ const CONFIDENCES = ['low', 'medium', 'high', 'absolute'];
 
 function normalizeConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {};
-  const hubPath = typeof c.hubPath === 'string' && c.hubPath.trim()
-    ? c.hubPath.trim().replace(/\\/g, '/')
-    : DEFAULTS.hubPath;
+  const hubPath = normalizeHubPath(typeof c.hubPath === 'string' && c.hubPath.trim() ? c.hubPath : DEFAULTS.hubPath);
   return {
     hubPath,
     pctxPath: typeof c.pctxPath === 'string' && c.pctxPath.trim()
-      ? c.pctxPath.trim()
+      ? normalizeHubPath(c.pctxPath)
       : path.join(hubPath, 'tools', 'pctx', 'pctx.py'),
-    python: typeof c.python === 'string' && c.python.trim() ? c.python.trim() : DEFAULTS.python,
-    pythonArgs: Array.isArray(c.pythonArgs) ? c.pythonArgs.map(String) : DEFAULTS.pythonArgs.slice(),
+    python: typeof c.python === 'string' ? c.python.trim() : '',
+    pythonArgs: Array.isArray(c.pythonArgs) ? c.pythonArgs.map(String) : [],
     promptInjection: c.promptInjection !== false,
     tools: c.tools !== false,
     maxRecall: Number.isFinite(c.maxRecall) ? Math.max(1, Math.trunc(c.maxRecall)) : DEFAULTS.maxRecall,
@@ -730,29 +849,199 @@ function normalizeConfig(raw) {
   };
 }
 
-function runPctx(config, args, timeoutMs = 30000) {
+const PYTHON_PROBE_CODE = 'import sys, yaml; print("PYVER=" + ".".join(map(str, sys.version_info[:3]))); print("YAMLVER=" + str(getattr(yaml, "__version__", "unknown")))';
+let pythonRuntimeCache = { key: '', at: 0, runtime: null, error: '' };
+
+function pythonSourceLabel(source) {
+  return ({ env: '环境变量 AGENTHUB_PYTHON', config: '配置指定', 'dsh-runtime': 'DSH 自带', path: '系统 PATH' })[source] || source || '自动探测';
+}
+
+/**
+ * DSH ships a Python runtime (with PyYAML via its workspace dependencies) in
+ * %DSH_HOME%/dsh-runtimes/*\/dependencies/python. Prefer it so a fresh device
+ * does not need a separately installed Python; fall back to config/env/PATH.
+ * Candidate layouts cover Windows (python.exe) and POSIX (bin/python3, bin/python).
+ */
+function bundledPythonCandidates() {
+  const root = path.join(dshHomeDir(), 'dsh-runtimes');
+  let runtimes = [];
+  try {
+    runtimes = readdirSync(root, { withFileTypes: true })
+      .filter((ent) => ent.isDirectory())
+      .map((ent) => path.join(root, ent.name))
+      .sort();
+  } catch {
+    return [];
+  }
+  const rels = process.platform === 'win32'
+    ? ['python.exe']
+    : ['bin/python3', 'bin/python', 'python3', 'python'];
+  const out = [];
+  const seen = new Set();
+  for (const runtimeDir of runtimes) {
+    const pyDir = path.join(runtimeDir, 'dependencies', 'python');
+    for (const rel of rels) {
+      const candidate = path.join(pyDir, rel);
+      if (existsSync(candidate) && !seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+  }
+  return out;
+}
+
+function pythonCandidates(config) {
+  const out = [];
+  const seen = new Set();
+  const add = (python, args = [], source = 'auto') => {
+    const cmd = String(python || '').trim();
+    if (!cmd) return;
+    const a = Array.isArray(args) ? args.map(String) : [];
+    const dedupe = `${cmd}\u0000${a.join('\u0001')}`;
+    if (seen.has(dedupe)) return;
+    seen.add(dedupe);
+    out.push({ python: cmd, args: a, source });
+  };
+  const env = String(process.env.AGENTHUB_PYTHON || '').trim();
+  if (env) add(env, [], 'env');
+  if (config.python) add(config.python, config.pythonArgs || [], 'config');
+  for (const bundled of bundledPythonCandidates()) add(bundled, [], 'dsh-runtime');
+  if (process.platform === 'win32') add('py', ['-3'], 'path');
+  add('python3', [], 'path');
+  add('python', [], 'path');
+  return out;
+}
+
+function probePythonCandidate(candidate) {
   return new Promise((resolve) => {
-    execFile(
-      config.python,
-      [...config.pythonArgs, config.pctxPath, '--hub', config.hubPath, ...args],
-      {
-        cwd: config.hubPath,
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024,
-        encoding: 'utf8',
-      },
-      (error, stdout, stderr) => {
-        let code = 0;
-        if (error) code = typeof error.code === 'number' ? error.code : 1;
-        resolve({
-          code,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-          error: error ? String(error.message ?? error) : null,
-        });
-      },
-    );
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      const child = execFile(
+        candidate.python,
+        [...candidate.args, '-c', PYTHON_PROBE_CODE],
+        {
+          timeout: 5000,
+          windowsHide: true,
+          maxBuffer: 64 * 1024,
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        },
+        (error, stdout, stderr) => {
+          const out = String(stdout ?? '');
+          const err = String(stderr ?? '').trim();
+          if (error) {
+            let reason = '';
+            if (error.code === 'ENOENT') reason = '找不到可执行文件';
+            else if (error.killed || error.signal) reason = '运行超时';
+            else if (/No module named ['"]?yaml/i.test(err)) reason = '缺少 PyYAML';
+            else reason = err.split(/\r?\n/).find(Boolean) || String(error.message ?? error);
+            finish({ ok: false, reason });
+            return;
+          }
+          const versionMatch = out.match(/^PYVER=(\d+)\.(\d+)\.(\d+)/m);
+          const yamlMatch = out.match(/^YAMLVER=(.+)$/m);
+          if (!versionMatch) {
+            finish({ ok: false, reason: '无法读取 Python 版本' });
+            return;
+          }
+          const major = Number(versionMatch[1]);
+          const minor = Number(versionMatch[2]);
+          if (major < 3 || (major === 3 && minor < 8)) {
+            finish({ ok: false, reason: `Python ${major}.${minor} 过旧（需要 3.8+）` });
+            return;
+          }
+          finish({
+            ok: true,
+            version: `${versionMatch[1]}.${versionMatch[2]}.${versionMatch[3]}`,
+            yamlVersion: String(yamlMatch?.[1] || 'unknown').trim(),
+          });
+        },
+      );
+      child.on('error', (err) => finish({
+        ok: false,
+        reason: err?.code === 'ENOENT' ? '找不到可执行文件' : String(err?.message ?? err),
+      }));
+      child.stdin?.on('error', () => {});
+    } catch (err) {
+      finish({ ok: false, reason: String(err?.message ?? err) });
+    }
+  });
+}
+
+async function resolvePythonRuntime(config) {
+  const candidates = pythonCandidates(config);
+  const key = `${dshHomeDir()}\u0000${candidates.map((c) => `${c.python}\u0001${c.args.join('\u0002')}\u0001${c.source}`).join('\u0003')}`;
+  const now = Date.now();
+  if (pythonRuntimeCache.key === key && pythonRuntimeCache.at) {
+    const ttl = pythonRuntimeCache.runtime ? 10 * 60 * 1000 : 15 * 1000;
+    if (now - pythonRuntimeCache.at < ttl) {
+      if (pythonRuntimeCache.runtime) return pythonRuntimeCache.runtime;
+      throw new Error(pythonRuntimeCache.error);
+    }
+  }
+  const failures = [];
+  for (const candidate of candidates) {
+    const probe = await probePythonCandidate(candidate);
+    if (probe.ok) {
+      const runtime = {
+        ...candidate,
+        label: pythonSourceLabel(candidate.source),
+        version: probe.version,
+        yamlVersion: probe.yamlVersion,
+      };
+      pythonRuntimeCache = { key, at: Date.now(), runtime, error: '' };
+      return runtime;
+    }
+    failures.push(`${candidate.python}${candidate.args.length ? ' ' + candidate.args.join(' ') : ''}（${probe.reason}，${pythonSourceLabel(candidate.source)}）`);
+  }
+  const tried = failures.slice(0, 7).join('；') || '没有候选解释器';
+  const error = `AgentHub 的运行需要 Python 3.8+ 与 PyYAML，但没有找到可用解释器。已尝试：${tried}。请安装 Python 3 并执行 “<python> -m pip install pyyaml”；或在插件配置里把 python 设为解释器路径（也可设置环境变量 AGENTHUB_PYTHON）。DSH 自带 Python 存在时会优先自动使用。`;
+  pythonRuntimeCache = { key, at: Date.now(), runtime: null, error };
+  appendPluginLog('error', 'python runtime unavailable', tried);
+  throw new Error(error);
+}
+
+async function runPctx(config, args, timeoutMs = 30000) {
+  let runtime;
+  try {
+    runtime = await resolvePythonRuntime(config);
+  } catch (err) {
+    return { code: 127, stdout: '', stderr: String(err?.message ?? err), error: 'python_runtime_unavailable' };
+  }
+  return await new Promise((resolve) => {
+    try {
+      execFile(
+        runtime.python,
+        [...runtime.args, config.pctxPath, '--hub', config.hubPath, ...args],
+        {
+          cwd: existsSync(config.hubPath) ? config.hubPath : undefined,
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 8 * 1024 * 1024,
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        },
+        (error, stdout, stderr) => {
+          let code = 0;
+          if (error) code = typeof error.code === 'number' ? error.code : 1;
+          const errText = String(stderr ?? '').trim();
+          resolve({
+            code,
+            stdout: String(stdout ?? ''),
+            stderr: errText || (error ? String(error.message ?? error) : ''),
+            error: error ? String(error.message ?? error) : null,
+          });
+        },
+      );
+    } catch (err) {
+      resolve({ code: 1, stdout: '', stderr: String(err?.message ?? err), error: String(err?.message ?? err) });
+    }
   });
 }
 
@@ -1613,7 +1902,7 @@ function readManifestFile(hubPath) {
   const seedPath = path.join(hubPath, 'seed.json');
   if (!existsSync(seedPath)) return { manifest: null, error: null };
   try {
-    const manifest = JSON.parse(readFileSync(seedPath, 'utf8'));
+    const manifest = readJsonFileSync(seedPath);
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
       return { manifest: null, error: 'seed.json 顶层不是 JSON 对象' };
     }
@@ -1626,13 +1915,29 @@ function readManifestFile(hubPath) {
 /** Read the Seed manifest + pctx capabilities and decide compatibility. */
 async function hostHubInfo(config) {
   const hubPath = config.hubPath;
+  const hubExists = Boolean(hubPath) && existsSync(hubPath);
+  if (!existsSync(config.pctxPath)) {
+    const fallbackPctx = path.join(hubPath, 'tools', 'pctx', 'pctx.py');
+    if (existsSync(fallbackPctx)) config.pctxPath = fallbackPctx;
+  }
   const hubYaml = existsSync(path.join(hubPath, 'hub.yaml'));
   const pctxFile = existsSync(config.pctxPath);
   const { manifest, error: manifestError } = readManifestFile(hubPath);
   let cap = null;
+  let runtime = null;
+  let runtimeError = null;
+  let capError = '';
   if (hubYaml && pctxFile) {
-    const r = await jsonCall(config, ['capabilities'], 8000);
-    if (r.data && typeof r.data === 'object' && r.data.ok) cap = r.data;
+    try {
+      runtime = await resolvePythonRuntime(config);
+    } catch (err) {
+      runtimeError = err;
+    }
+    if (runtime) {
+      const r = await jsonCall(config, ['capabilities'], 8000);
+      if (r.data && typeof r.data === 'object' && r.data.ok) cap = r.data;
+      else capError = String(r.stderr || r.stdout || r.error || 'pctx capabilities failed').trim().slice(0, 600);
+    }
   }
   let rawContract = manifest?.contractVersion;
   if (!Number.isInteger(rawContract)) rawContract = cap?.contractVersion;
@@ -1641,9 +1946,14 @@ async function hostHubInfo(config) {
   const capFeatures = Array.isArray(cap?.features) ? cap.features.map(String) : [];
   let compat = 'ok';
   let message = '';
-  if (!hubYaml || !pctxFile) {
+  if (!hubExists) {
     compat = 'uninitialized';
-    message = !hubPath ? '未绑定 Hub 目录' : (!hubYaml ? '目录中没有 hub.yaml，可能不是 AgentHub Seed。' : '目录中没有 tools/pctx/pctx.py，Seed 不完整。');
+    message = !hubPath
+      ? '未绑定 Hub 目录'
+      : `Hub 目录不存在：${hubPath}。绑定路径可能来自另一台设备、磁盘未挂载或目录已移动；请切换到已有 Seed 或重新安装。`;
+  } else if (!hubYaml || !pctxFile) {
+    compat = 'uninitialized';
+    message = !hubYaml ? `目录中没有 hub.yaml，可能不是 AgentHub Seed：${hubPath}` : `Seed 不完整：缺少 ${config.pctxPath}`;
   } else if (manifestError) {
     compat = 'invalid_seed';
     message = `seed.json 无法解析：${manifestError}`;
@@ -1653,12 +1963,23 @@ async function hostHubInfo(config) {
   } else if (contractVersion !== null && contractVersion < MIN_SUPPORTED_CONTRACT) {
     compat = 'seed_too_old';
     message = `Seed contractVersion=${contractVersion} 低于本插件最低要求 ${MIN_SUPPORTED_CONTRACT}，请升级 Hub Seed。`;
+  } else if (runtimeError) {
+    compat = 'runtime_error';
+    message = `无法运行 pctx：${String(runtimeError?.message ?? runtimeError)}`;
   } else if (!manifest) {
     compat = 'legacy';
     message = '旧版 Seed：没有 seed.json，按基础能力兼容模式运行；建议升级 Hub Seed。';
   } else if (contractVersion === null) {
     compat = 'legacy';
     message = 'Seed 未声明 contractVersion，按基础能力兼容模式运行。';
+  } else if (capError) {
+    if (/invalid choice.*capabilities|unknown command.*capabilities|不存在.*capabilities/i.test(capError)) {
+      compat = 'legacy_capabilities_missing';
+      message = 'Seed 的 pctx 没有 capabilities 命令（可能被旧版本覆盖），按基础能力兼容模式运行。';
+    } else {
+      compat = 'pctx_error';
+      message = `pctx capabilities 执行失败：${capError}`;
+    }
   } else if (!cap) {
     compat = 'legacy_capabilities_missing';
     message = 'Seed 的 pctx 没有 capabilities 命令（可能被旧版本覆盖），按基础能力兼容模式运行。';
@@ -1686,6 +2007,9 @@ async function hostHubInfo(config) {
     compat,
     message,
     features,
+    runtime: runtime
+      ? { ok: true, source: runtime.source, label: runtime.label, python: runtime.python, version: runtime.version, yamlVersion: runtime.yamlVersion }
+      : { ok: false, message: runtimeError ? String(runtimeError?.message ?? runtimeError) : (hubYaml && pctxFile ? '未检查' : 'Seed 不完整，未执行 Python 环境检查') },
     seedSources: config.seedSources || [],
     officialSeedRepo: config.officialSeedRepo || DEFAULTS.officialSeedRepo,
     officialPluginRepo: config.officialPluginRepo || DEFAULTS.officialPluginRepo,
@@ -1721,6 +2045,7 @@ async function bindExistingHub(config, targetRaw, source = 'local') {
     pluginVersion: PLUGIN_VERSION,
     boundAt,
   });
+  appendPluginLog('info', 'hub bound', `${target} seed=${info.seedVersion || '?'} contract=${info.contractVersion ?? '?'}`);
   config.hubPath = target;
   config.pctxPath = probe.pctxPath;
   config.binding = { path: hubBindingPath(), source, boundAt };
@@ -1732,31 +2057,114 @@ async function hostHubBind(config, body) {
   return bindExistingHub(config, String(body?.hubPath ?? '').trim(), 'local');
 }
 
-function runExternal(file, args, timeoutMs = 120000) {
-  return new Promise((resolve) => {
-    execFile(file, args, {
-      timeout: timeoutMs,
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024,
-      encoding: 'utf8',
-    }, (error, stdout, stderr) => {
-      const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
-      resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
-    });
-  });
+function zipCrc32(buf) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j += 1) crc = (crc >>> 1) ^ (0xEDB88320 & -(crc & 1));
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+/**
+ * Pure Node ZIP extraction: no tar/powershell/unzip binary is required, which
+ * keeps Seed install working on clean Windows/macOS/Linux machines. It rejects
+ * absolute paths, .. traversal, symlink entries and oversized archives.
+ */
+function extractZipBuffer(buf, destDir) {
+  const root = path.resolve(destDir);
+  mkdirSync(root, { recursive: true });
+  if (buf.length < 22) throw new Error('解压失败：不是有效的 ZIP 文件（文件过短）');
+  let eocd = -1;
+  const lowest = Math.max(0, buf.length - 22 - 0xFFFF);
+  for (let i = buf.length - 22; i >= lowest; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('解压失败：不是有效的 ZIP 文件（找不到中央目录）');
+  if (buf.readUInt16LE(eocd + 4) !== 0 || buf.readUInt16LE(eocd + 6) !== 0) {
+    throw new Error('解压失败：不支持分卷 ZIP');
+  }
+  const totalEntries = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (totalEntries === 0xFFFF || cdOffset === 0xFFFFFFFF || cdSize === 0xFFFFFFFF) {
+    throw new Error('解压失败：不支持 ZIP64 归档');
+  }
+  if (cdOffset + cdSize > buf.length) throw new Error('解压失败：ZIP 中央目录越界');
+  const MAX_ENTRIES = 20000;
+  const MAX_TOTAL_UNCOMPRESSED = 256 * 1024 * 1024;
+  if (totalEntries > MAX_ENTRIES) throw new Error('解压失败：ZIP 文件条目过多');
+  let ptr = cdOffset;
+  let totalUncompressed = 0;
+  let files = 0;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (ptr + 46 > buf.length || buf.readUInt32LE(ptr) !== 0x02014b50) {
+      throw new Error('解压失败：ZIP 中央目录损坏');
+    }
+    const entryPtr = ptr;
+    const flags = buf.readUInt16LE(ptr + 8);
+    const method = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const uncompSize = buf.readUInt32LE(ptr + 24);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const extAttrs = buf.readUInt32LE(ptr + 38);
+    const localOffset = buf.readUInt32LE(ptr + 42);
+    if (ptr + 46 + nameLen + extraLen + commentLen > buf.length) throw new Error('解压失败：ZIP 条目元数据越界');
+    if (flags & 0x0001) throw new Error('解压失败：不支持加密 ZIP');
+    const rawName = buf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    ptr += 46 + nameLen + extraLen + commentLen;
+    if (!rawName) continue;
+    if (rawName.startsWith('/') || /^[A-Za-z]:/.test(rawName) || rawName.includes('\0')) {
+      throw new Error(`解压失败：发现非法绝对路径条目 ${rawName}`);
+    }
+    const segments = rawName.split('/').filter((s) => s && s !== '.');
+    if (segments.some((s) => s === '..')) throw new Error(`解压失败：发现路径穿越条目 ${rawName}`);
+    if (segments.length === 0) continue;
+    const target = path.resolve(root, ...segments);
+    if (target !== root && !target.startsWith(root + path.sep)) {
+      throw new Error(`解压失败：条目超出目标目录 ${rawName}`);
+    }
+    const unixMode = (extAttrs >>> 16) & 0xFFFF;
+    if ((unixMode & 0xF000) === 0xA000) throw new Error(`解压失败：不支持符号链接条目 ${rawName}`);
+    if (rawName.endsWith('/')) {
+      mkdirSync(target, { recursive: true });
+      continue;
+    }
+    if (method !== 0 && method !== 8) throw new Error(`解压失败：不支持的 ZIP 压缩方式 ${method}`);
+    totalUncompressed += uncompSize;
+    if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED) throw new Error('解压失败：ZIP 解压后体积过大');
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`解压失败：本地文件头损坏 ${rawName}`);
+    }
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > buf.length) throw new Error(`解压失败：文件数据越界 ${rawName}`);
+    const compressed = buf.subarray(dataStart, dataStart + compSize);
+    let data;
+    if (method === 0) {
+      data = compressed;
+    } else {
+      try {
+        data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, uncompSize) });
+      } catch (err) {
+        throw new Error(`解压失败：${rawName} 的压缩数据损坏（${String(err?.message ?? err)}）`);
+      }
+    }
+    if (data.length !== uncompSize) throw new Error(`解压失败：${rawName} 解压大小不一致`);
+    if (zipCrc32(data) !== buf.readUInt32LE(entryPtr + 16)) throw new Error(`解压失败：${rawName} CRC 校验失败`);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, data, { mode: 0o644 });
+    files += 1;
+  }
+  if (files === 0) throw new Error('解压失败：ZIP 中没有文件');
+  return files;
 }
 
 async function extractZip(zipPath, destDir) {
-  let r = await runExternal('tar', ['-xf', zipPath, '-C', destDir], 120000);
-  if (r.code === 0) return;
-  // Windows fallback if bsdtar is absent.
-  const ps = await runExternal('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
-  ], 120000);
-  if (ps.code !== 0) {
-    throw new Error(`解压 Seed 压缩包失败：${(r.stderr || ps.stderr || 'tar/powershell failed').trim().slice(0, 800)}`);
-  }
+  return extractZipBuffer(await fs.readFile(zipPath), destDir);
 }
 
 async function findSeedRoot(dir, depth = 0) {
@@ -1778,6 +2186,7 @@ async function hostHubInit(config, body) {
   const sourceLabel = String(body?.sourceId || body?.sourceLabel || 'remote').trim();
   if (!target) throw new Error('目标 Hub 目录不能为空');
   if (!url) throw new Error('请选择下载源或填写 Seed 压缩包 URL');
+  try { await resolvePythonRuntime(config); } catch (err) { throw new Error(`运行环境未就绪，无法安装 Seed：${String(err?.message ?? err)}`); }
   let parsed;
   try { parsed = new URL(url); } catch { throw new Error(`无效的 Seed URL：${url}`); }
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Seed URL 只支持 http/https 压缩包地址');
@@ -1885,6 +2294,7 @@ async function hostSeedInstallRelease(config, body) {
   const repo = parseGithubRepo(String(body?.repo ?? '').trim() || config.officialSeedRepo);
   const tag = String(body?.tag ?? '').trim();
   if (!tag) throw new Error('请选择要安装的 Seed Release 版本');
+  try { await resolvePythonRuntime(config); } catch (err) { throw new Error(`运行环境未就绪，无法安装 Seed：${String(err?.message ?? err)}`); }
   const record = await resolveSeedRecordForInstall(repo, tag);
   const entry = record.entry;
   const contract = Number.isInteger(entry.contractVersion) ? entry.contractVersion : null;
@@ -1985,6 +2395,7 @@ async function hostSeedInstallRelease(config, body) {
       seedVersion: info.seedVersion || null, contractVersion: info.contractVersion,
       pluginVersion: PLUGIN_VERSION, boundAt, release: releaseMeta,
     });
+    appendPluginLog('info', 'seed release installed', `${repo.full}@${tag} v${version} -> ${target} source=${installSource}`);
     config.hubPath = target;
     config.pctxPath = path.join(target, 'tools', 'pctx', 'pctx.py');
     config.binding = { path: hubBindingPath(), source: 'github-release', boundAt, release: releaseMeta };
@@ -2338,7 +2749,9 @@ function installClientRoutes(ctx, config) {
             const body = await readJsonBody(request);
             return jsonHttp({ ok: true, result: await handler(body) });
           } catch (err) {
-            return jsonHttp({ ok: false, message: String(err?.message ?? err) }, 400);
+            const message = String(err?.message ?? err);
+            appendPluginLog('warn', `route ${name} failed`, message);
+            return jsonHttp({ ok: false, message }, 400);
           }
         },
       }), `dsh-agenthub: route ${name}`);
@@ -2487,6 +2900,7 @@ function installCommands(ctx, config) {
 export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig);
   applyHubBinding(config);
+  appendPluginLog('info', 'plugin applied', `v${PLUGIN_VERSION} hub=${config.hubPath} python=${config.python || 'auto'}`);
   if (config.tools) installTools(ctx, config);
   if (config.promptInjection) installProjectPrompt(ctx, config);
   if (config.autoRecall) installAutoRecall(ctx, config);

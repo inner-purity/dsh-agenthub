@@ -2,7 +2,6 @@
     - id: dsh-agenthub
       name: '@local/dsh-agenthub'
       config:
-        python: py
         autoRecall: true
         autoCapture: true
         client: true

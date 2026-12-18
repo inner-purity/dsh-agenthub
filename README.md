@@ -1,6 +1,6 @@
 # dsh-agenthub
 
-AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.3).
+AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.4).
 
 The local AgentHub owns all data, rules and the `pctx` CLI. This plugin is a thin adapter. It does **not** bundle a Seed.
 
@@ -53,7 +53,15 @@ Knowledge lifecycle is on the `pctx` CLI: `remember` has near-duplicate blocking
 - **LLM curator**: `curatorDelayMs` after turn end, `ctx.llm.stream` using the current Session's provider/model reads up to `curatorBatch` queue files plus existing knowledge titles, returns strict JSON `{"entries":[...]}` (max 2). Entries are written via `pctx remember --status candidate` (dedupe blocks duplicates). Queue files are removed after successful processing; failures leave them for retry. `/agenthub curate` or the `agenthub_curate` tool triggers it immediately.
 - `autoCapture=false` stops queueing; `curator=false` stops automatic processing (manual curate still works); `autoRecall=false` disables auto recall.
 
-Requires a bound Hub folder (or configured `hubPath`), Python 3 + PyYAML. The plugin does not store data in DSH itself and never touches project runtime systems.
+Requires a bound Hub folder (or configured `hubPath`). The Seed's `pctx` CLI requires Python 3.8+ with PyYAML; see the runtime section below. The plugin does not store data in DSH itself and never touches project runtime systems.
+
+## Runtime and cross-device behavior
+
+- **Python auto-discovery**: DSH often ships a Python runtime under `%DSH_HOME%/dsh-runtimes/*/dependencies/python` (Windows `python.exe`; POSIX `bin/python3` / `bin/python`). The plugin probes and prefers it, so a new device normally needs no separately installed Python. Override order: `AGENTHUB_PYTHON` env → plugin config `python` → DSH bundled runtime → `py -3` on Windows → `python3` / `python` on PATH. Each candidate is verified with `import yaml` before use.
+- **Failure UX**: if no interpreter works, Settings shows `运行环境异常` with the candidates tried and an actionable installation hint (`<python> -m pip install pyyaml`). `pythonArgs` is paired with an explicit `python` config; the auto path supplies its own safe defaults.
+- **No external archive tools**: Seed ZIP/extracted tag archives are unpacked in-process by Node (`zlib`), with path-traversal, symlink, CRC and size checks; no `tar`, `unzip` or PowerShell is required. `git` is optional and only used for credential-helper token lookup.
+- **User-specific data**: sidecars live under DSH_HOME (`agenthub.json`, `agenthub-workspaces.json`, `agenthub-sessions.json`, `agenthub-release-cache.json`). JSON writes are atomic and keep the previous valid content as `<file>.bak`. `agenthub.log` is rotated at 2 MB (`agenthub.log.1`); tokens are redacted and no prompt/knowledge bodies are logged.
+- **Paths**: no machine-specific absolute paths are baked into the plugin; hub paths are binding data and support `~` expansion. A binding copied from another device whose path is missing is reported explicitly (and may fall back to the configured `hubPath`); workspace path matching is case-folded only on Windows.
 
 ## Not in v0.5
 
@@ -73,7 +81,7 @@ Requires a bound Hub folder (or configured `hubPath`), Python 3 + PyYAML. The pl
 | `officialSeedRepo` | `inner-purity/AgentHub-Seed` | GitHub repo used by the Seed Release picker |
 | `officialPluginRepo` | `inner-purity/dsh-agenthub` | GitHub repo used by the plugin Release picker |
 | `seedSources` | GitHub/Gitee (URL empty) | legacy direct-ZIP sources; not shown in Settings and only used by the compatibility `hub-init` route |
-| `python` / `pythonArgs` | `py` / `["-3"]` | Python launcher |
+| `python` / `pythonArgs` | auto (DSH bundled → PATH) / `[]` | optional explicit Python interpreter; `AGENTHUB_PYTHON` also works |
 | `promptInjection` | `true` | per-agent project context section |
 | `tools` | `true` | register the 5 tools |
 | `maxRecall` | `8` | `agenthub_recall` default limit |
