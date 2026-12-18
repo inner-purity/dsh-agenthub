@@ -231,7 +231,7 @@ window.__ModuleLoader__.load({
 .ah-filter-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 14px; }
 .ah-tag-select { width: 220px; max-width: 100%; }
 .ah-side-help { font-size: 11.5px; line-height: 1.55; color: var(--ah-muted); }
-.ah-release-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.ah-release-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 420px; overflow-y: auto; overflow-x: hidden; padding-right: 6px; scrollbar-width: thin; }
 .ah-release-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--ah-line); border-radius: 10px; background: var(--ah-bg); }
 .ah-release-info { flex: 1; min-width: 240px; display: flex; flex-direction: column; gap: 3px; }
 .ah-release-title { font-size: 13.5px; font-weight: 600; }
@@ -1042,6 +1042,32 @@ window.__ModuleLoader__.load({
         return source;
       }
 
+      function releaseVersionParts(value) {
+        const m = String(value || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+        if (!m) return null;
+        return { nums: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] || '' };
+      }
+
+      function sortReleaseRows(rows) {
+        return [...(Array.isArray(rows) ? rows : [])].sort((a, b) => {
+          const A = releaseVersionParts(a?.version);
+          const B = releaseVersionParts(b?.version);
+          if (A && B) {
+            for (let i = 0; i < 3; i += 1) if (A.nums[i] !== B.nums[i]) return B.nums[i] - A.nums[i];
+            if (A.pre !== B.pre) return A.pre ? 1 : -1;
+            if (A.pre && B.pre) return B.pre.localeCompare(A.pre);
+          } else if (A || B) {
+            return A ? -1 : 1;
+          }
+          return String(b?.publishedAt || '').localeCompare(String(a?.publishedAt || ''));
+        });
+      }
+
+      function formatReleaseTime(value) {
+        const s = String(value || '').trim();
+        return s ? s.replace('T', ' ').slice(0, 19) : '';
+      }
+
       function renderEmpty(title, text, action) {
         return e(
           'div',
@@ -1515,6 +1541,8 @@ window.__ModuleLoader__.load({
         const pluginOfficial = hub?.officialPluginRepo || '';
         const seedIsOfficial = Boolean(seedOfficial) && seedRepoInput.trim().toLowerCase() === seedOfficial.toLowerCase();
         const pluginIsOfficial = Boolean(pluginOfficial) && pluginRepoInput.trim().toLowerCase() === pluginOfficial.toLowerCase();
+        const seedReleaseRows = sortReleaseRows(seedReleasesData?.releases);
+        const pluginReleaseRows = sortReleaseRows(pluginReleasesData?.releases);
         return e(
           React.Fragment,
           null,
@@ -1581,8 +1609,9 @@ window.__ModuleLoader__.load({
             ),
             seedReleasesData
               ? e('div', { className: 'ah-release-list' },
-                e('div', { className: 'ah-muted' }, `来源 ${seedReleasesData.repo} · 当前插件 v${seedReleasesData.pluginVersion} · 支持契约 ${seedReleasesData.supportedContract?.min}..${seedReleasesData.supportedContract?.max} · ${seedReleasesData.releases?.length || 0} 个 Release`),
-                ...(seedReleasesData.releases || []).map((rel) => e('div', { className: 'ah-release-row', key: rel.tag },
+                e('div', { className: 'ah-muted' }, `来源 ${seedReleasesData.repo} · 当前插件 v${seedReleasesData.pluginVersion} · 支持契约 ${seedReleasesData.supportedContract?.min}..${seedReleasesData.supportedContract?.max} · ${seedReleaseRows.length} 个 Release${seedReleasesData.indexUpdatedAt ? ' · 索引更新于 ' + formatReleaseTime(seedReleasesData.indexUpdatedAt) : ''}${seedReleasesData.source === 'github-api' ? ' · GitHub API 回退' : (seedReleasesData.source === 'cache' ? ' · 本地缓存' : '')}`),
+                seedReleasesData.warning ? e('div', { className: 'ah-note' }, seedReleasesData.warning) : null,
+                ...seedReleaseRows.map((rel) => e('div', { className: 'ah-release-row', key: rel.tag },
                   e('div', { className: 'ah-release-info' },
                     e('div', { className: 'ah-release-title' }, `Seed ${rel.version}`, rel.prerelease ? e('span', { className: 'ah-chip', style: { marginLeft: 6 } }, '预发布') : null),
                     e('div', { className: 'ah-muted' }, `${rel.tag} · 契约 ${rel.contractVersion ?? '—'} · ${rel.compatible ? '兼容当前插件' : (rel.reason || '不兼容')}`),
@@ -1597,7 +1626,7 @@ window.__ModuleLoader__.load({
                 )),
               )
               : null,
-            seedReleasesData && (seedReleasesData.releases || []).length === 0 ? e('p', { className: 'ah-note' }, '该仓库还没有已发布的 Release。') : null,
+            seedReleasesData && seedReleaseRows.length === 0 ? e('p', { className: 'ah-note' }, '该仓库还没有已发布的 Release。') : null,
           ),
           e('section', { className: 'ah-panel' },
             e('div', { className: 'ah-panel-head' }, e('h2', { className: 'ah-h2' }, 'DSH 插件版本（GitHub Releases）')),
@@ -1612,8 +1641,9 @@ window.__ModuleLoader__.load({
             ),
             pluginReleasesData
               ? e('div', { className: 'ah-release-list' },
-                e('div', { className: 'ah-muted' }, `来源 ${pluginReleasesData.repo} · ${pluginReleasesData.releases?.length || 0} 个插件 Release`),
-                ...(pluginReleasesData.releases || []).map((rel) => e('div', { className: 'ah-release-row', key: rel.tag },
+                e('div', { className: 'ah-muted' }, `来源 ${pluginReleasesData.repo} · ${pluginReleaseRows.length} 个插件 Release${pluginReleasesData.indexUpdatedAt ? ' · 索引更新于 ' + formatReleaseTime(pluginReleasesData.indexUpdatedAt) : ''}${pluginReleasesData.source === 'github-api' ? ' · GitHub API 回退' : (pluginReleasesData.source === 'cache' ? ' · 本地缓存' : '')}`),
+                pluginReleasesData.warning ? e('div', { className: 'ah-note' }, pluginReleasesData.warning) : null,
+                ...pluginReleaseRows.map((rel) => e('div', { className: 'ah-release-row', key: rel.tag },
                   e('div', { className: 'ah-release-info' },
                     e('div', { className: 'ah-release-title' }, `dsh-agenthub ${rel.version}`, rel.prerelease ? e('span', { className: 'ah-chip', style: { marginLeft: 6 } }, '预发布') : null),
                     e('div', { className: 'ah-muted' }, `${rel.tag} · 支持契约 ${Array.isArray(rel.supportedContracts) ? rel.supportedContracts.join(', ') : '—'}${rel.compatibleWithBoundContract === null || rel.compatibleWithBoundContract === undefined ? '' : (rel.compatibleWithBoundContract ? ' · 适用于当前 Seed 契约' : ' · 不适用于当前 Seed 契约 ' + rel.currentContractVersion)}`),
@@ -1625,7 +1655,7 @@ window.__ModuleLoader__.load({
                 )),
               )
               : null,
-            pluginReleasesData && (pluginReleasesData.releases || []).length === 0 ? e('p', { className: 'ah-note' }, '该仓库还没有已发布的插件 Release。') : null,
+            pluginReleasesData && pluginReleaseRows.length === 0 ? e('p', { className: 'ah-note' }, '该仓库还没有已发布的插件 Release。') : null,
           ),
         );
       }

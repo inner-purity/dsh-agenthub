@@ -53,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.6';
+const PLUGIN_VERSION = '0.5.7';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -354,16 +354,25 @@ function readStoredReleaseIndex(kind, repoFull) {
 
 async function fetchStaticReleaseIndex(kind, repoInput) {
   const repo = parseGithubRepo(repoInput);
+  // raw.githubusercontent.com is CDN-cached by branch for several minutes.
+  // An explicit refresh must not accept that stale branch snapshot; a unique
+  // query plus no-cache headers bypasses the CDN for the version list.
+  const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const urls = [
-    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/main/release-index.json`,
-    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/master/release-index.json`,
-    `https://cdn.jsdelivr.net/gh/${repo.owner}/${repo.repo}@main/release-index.json`,
+    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/main/release-index.json?ts=${stamp}`,
+    `https://raw.githubusercontent.com/${repo.owner}/${repo.repo}/master/release-index.json?ts=${stamp}`,
+    `https://cdn.jsdelivr.net/gh/${repo.owner}/${repo.repo}@main/release-index.json?ts=${stamp}`,
   ];
   let lastError = null;
   for (const url of urls) {
     try {
       const res = await fetch(url, {
-        headers: await githubHeaders({ Accept: 'application/json, text/plain, */*' }),
+        headers: await githubHeaders({
+          Accept: 'application/json, text/plain, */*',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
+        }),
+        cache: 'no-store',
         redirect: 'follow', signal: AbortSignal.timeout(20000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2449,6 +2458,27 @@ async function hostSeedInstallRelease(config, body) {
   }
 }
 
+function releaseVersionParts(value) {
+  const m = String(value || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!m) return null;
+  return { nums: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] || '' };
+}
+
+function sortReleasesNewestFirst(releases) {
+  return [...(Array.isArray(releases) ? releases : [])].sort((a, b) => {
+    const A = releaseVersionParts(a?.version);
+    const B = releaseVersionParts(b?.version);
+    if (A && B) {
+      for (let i = 0; i < 3; i += 1) if (A.nums[i] !== B.nums[i]) return B.nums[i] - A.nums[i];
+      if (A.pre !== B.pre) return A.pre ? 1 : -1; // stable release wins over prerelease
+      if (A.pre && B.pre) return B.pre.localeCompare(A.pre);
+    } else if (A || B) {
+      return A ? -1 : 1;
+    }
+    return String(b?.publishedAt || '').localeCompare(String(a?.publishedAt || ''));
+  });
+}
+
 async function hostSeedReleases(config, body) {
   const repoInput = String(body?.repo ?? '').trim() || config.officialSeedRepo;
   const repo = parseGithubRepo(repoInput);
@@ -2462,7 +2492,8 @@ async function hostSeedReleases(config, body) {
   try {
     const idx = await fetchStaticReleaseIndex('seed', repo.full);
     return {
-      ...base, source: 'index', releases: idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full)),
+      ...base, source: 'index', fetchedAt: new Date().toISOString(), indexUpdatedAt: idx.index.updatedAt || null,
+      releases: sortReleasesNewestFirst(idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full))),
     };
   } catch (err) {
     indexError = err;
@@ -2470,16 +2501,16 @@ async function hostSeedReleases(config, body) {
   let apiError = null;
   try {
     const result = await listSeedReleases(config, repo.full);
-    return { ...base, source: 'github-api', releases: result.releases };
+    return { ...base, source: 'github-api', fetchedAt: new Date().toISOString(), releases: sortReleasesNewestFirst(result.releases) };
   } catch (err) {
     apiError = err;
   }
   const cached = readStoredReleaseIndex('seed', repo.full);
   if (cached?.index && Array.isArray(cached.index.releases)) {
     return {
-      ...base, source: 'cache', cacheSavedAt: cached.fetchedAt || null,
+      ...base, source: 'cache', fetchedAt: new Date().toISOString(), cacheSavedAt: cached.fetchedAt || null, indexUpdatedAt: cached.index.updatedAt || null,
       warning: `仓库版本索引与 GitHub API 均不可用；显示本地缓存（${cached.fetchedAt || '时间未知'}）`,
-      releases: cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full)),
+      releases: sortReleasesNewestFirst(cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => seedIndexEntryToUi(e, repo.full))),
     };
   }
   throw new Error(`读取 Seed 版本失败：版本索引(${String(indexError?.message ?? indexError)})；GitHub API(${String(apiError?.message ?? apiError)})`);
@@ -2499,8 +2530,8 @@ async function hostPluginReleases(config, body) {
   try {
     const idx = await fetchStaticReleaseIndex('plugin', repo.full);
     return {
-      ...base, source: 'index',
-      releases: idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract)),
+      ...base, source: 'index', fetchedAt: new Date().toISOString(), indexUpdatedAt: idx.index.updatedAt || null,
+      releases: sortReleasesNewestFirst(idx.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract))),
     };
   } catch (err) {
     indexError = err;
@@ -2508,16 +2539,16 @@ async function hostPluginReleases(config, body) {
   let apiError = null;
   try {
     const result = await listPluginReleases(config, repo.full);
-    return { ...base, source: 'github-api', releases: result.releases };
+    return { ...base, source: 'github-api', fetchedAt: new Date().toISOString(), releases: sortReleasesNewestFirst(result.releases) };
   } catch (err) {
     apiError = err;
   }
   const cached = readStoredReleaseIndex('plugin', repo.full);
   if (cached?.index && Array.isArray(cached.index.releases)) {
     return {
-      ...base, source: 'cache', cacheSavedAt: cached.fetchedAt || null,
+      ...base, source: 'cache', fetchedAt: new Date().toISOString(), cacheSavedAt: cached.fetchedAt || null, indexUpdatedAt: cached.index.updatedAt || null,
       warning: `仓库版本索引与 GitHub API 均不可用；显示本地缓存（${cached.fetchedAt || '时间未知'}）`,
-      releases: cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract)),
+      releases: sortReleasesNewestFirst(cached.index.releases.filter((e) => e && e.version && e.tag).map((e) => pluginIndexEntryToUi(e, repo.full, boundContract))),
     };
   }
   throw new Error(`读取插件版本失败：版本索引(${String(indexError?.message ?? indexError)})；GitHub API(${String(apiError?.message ?? apiError)})`);

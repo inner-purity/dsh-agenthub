@@ -101,6 +101,7 @@ flowchart TB
 - **知识**：审阅候选、查看已验证经验、召回搜索；支持新增/编辑、AI 优化建议、通过/合并/拒绝/过期。
 - **设置**：当前 Hub 与运行环境、Seed 版本管理、插件版本列表。
 - 每轮对话末尾的卡片可决定是否沉淀本轮知识；默认不自动写入。
+- 版本列表按**新版本到旧版本**排序；版本较多时在列表区域内滚动；每次读取使用绕过 CDN 的刷新请求，并显示索引更新时间。
 - Agent 工具：`agenthub_context`、`agenthub_recall`、`agenthub_remember`、`agenthub_bootstrap`、`agenthub_curate`。
 - 斜杠命令：`/agenthub help | list | context | validate [project] | recall <keywords> | bootstrap <id> [name] | curate`。
 
