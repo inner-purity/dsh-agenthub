@@ -1,8 +1,25 @@
 {
   "schemaVersion": 1,
   "kind": "plugin",
-  "updatedAt": "2026-12-18T05:26:29Z",
+  "updatedAt": "2026-12-18T06:56:05Z",
   "releases": [
+    {
+      "version": "0.5.7",
+      "tag": "dsh-v0.5.7",
+      "supportedContracts": [
+        1,
+        2
+      ],
+      "asset": "dsh-agenthub-0.5.7.zip",
+      "sha256": "fc45bc347a112ad13164b55f2f519f9812f98e06afe3cbafd220fcec739a2c4d",
+      "size": 76750,
+      "downloadUrl": "https://github.com/inner-purity/dsh-agenthub/releases/download/dsh-v0.5.7/dsh-agenthub-0.5.7.zip",
+      "manifestUrl": "https://github.com/inner-purity/dsh-agenthub/releases/download/dsh-v0.5.7/plugin-release.json",
+      "htmlUrl": "https://github.com/inner-purity/dsh-agenthub/releases/tag/dsh-v0.5.7",
+      "sourceArchiveUrl": "https://codeload.github.com/inner-purity/dsh-agenthub/zip/refs/tags/dsh-v0.5.7",
+      "prerelease": false,
+      "publishedAt": "2026-12-18T06:56:02Z"
+    },
     {
       "version": "0.5.6",
       "tag": "dsh-v0.5.6",
