@@ -53,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.5';
+const PLUGIN_VERSION = '0.5.6';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -988,8 +988,8 @@ function probePythonCandidate(candidate) {
           }
           const major = Number(versionMatch[1]);
           const minor = Number(versionMatch[2]);
-          if (major < 3 || (major === 3 && minor < 8)) {
-            finish({ ok: false, reason: `Python ${major}.${minor} 过旧（需要 3.8+）` });
+          if (major < 3 || (major === 3 && minor < 9)) {
+            finish({ ok: false, reason: `Python ${major}.${minor} 过旧（需要 3.9+）` });
             return;
           }
           finish({
@@ -1037,7 +1037,7 @@ async function resolvePythonRuntime(config) {
     failures.push(`${candidate.python}${candidate.args.length ? ' ' + candidate.args.join(' ') : ''}（${probe.reason}，${pythonSourceLabel(candidate.source)}）`);
   }
   const tried = failures.slice(0, 7).join('；') || '没有候选解释器';
-  const error = `AgentHub 的运行需要 Python 3.8+ 与 PyYAML，但没有找到可用解释器。已尝试：${tried}。请安装 Python 3 并执行 “<python> -m pip install pyyaml”；或在插件配置里把 python 设为解释器路径（也可设置环境变量 AGENTHUB_PYTHON）。DSH 自带 Python 存在时会优先自动使用。`;
+  const error = `AgentHub 的运行需要 Python 3.9+ 与 PyYAML，但没有找到可用解释器。已尝试：${tried}。请安装 Python 3 并执行 “<python> -m pip install pyyaml”；或在插件配置里把 python 设为解释器路径（也可设置环境变量 AGENTHUB_PYTHON）。DSH 自带 Python 存在时会优先自动使用。`;
   pythonRuntimeCache = { key, at: Date.now(), runtime: null, error };
   appendPluginLog('error', 'python runtime unavailable', tried);
   throw new Error(error);

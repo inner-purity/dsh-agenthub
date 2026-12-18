@@ -1,112 +1,181 @@
 # dsh-agenthub
 
-AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.5).
+**DeepSeek Harness 的 AgentHub 适配插件：把本地项目上下文、经验与确定性工具带给 Agent。**
 
-The local AgentHub owns all data, rules and the `pctx` CLI. This plugin is a thin adapter. It does **not** bundle a Seed.
+[![Release](https://img.shields.io/github/v/release/inner-purity/dsh-agenthub?label=release&style=flat-square)](https://github.com/inner-purity/dsh-agenthub/releases)
+[![Seed](https://img.shields.io/badge/Seed-AgentHub--Seed-24292f?style=flat-square)](https://github.com/inner-purity/AgentHub-Seed)
 
-## Hub binding and Seed versions (v0.5)
+> 项目事实留在本地文件；Agent 通过 `pctx` 读取、检索和沉淀经验；DSH 负责对话、模型与工具调度。
 
-- Binding file: `%DSH_HOME%/agenthub.json` (DSH_HOME defaults to `%USERPROFILE%/.dsh`), e.g. `{"hubPath":"C:/path/to/AgentHub"}`. Any folder chosen by the user can be bound.
-- Priority: `AGENTHUB_HOME` env > binding file > plugin row `hubPath` (default `~/Documents/AgentHub`). `pctxPath` is derived from the chosen hub unless explicitly configured.
-- The AgentHub page has a **current Hub** summary, a **切换到已有 Seed** panel (the path input is the existing Seed root containing `seed.json` / `hub.yaml`; **校验并绑定** validates it, writes `hubPath`, and switches the current Hub — it never downloads, copies, moves, or deletes files), and an **安装新 Seed (GitHub Releases)** panel for installing another version into a new directory and switching to it.
-- `seedSources` config is legacy `[{id,label,url}]` / `{github,{label,url},gitee}` data; the Settings page no longer exposes the old remote ZIP wizard, and the `hub-init` host route remains only for compatibility. Remote installs use the versioned release manager instead.
-- Compatibility: `seed.json` has `seedVersion` / `contractVersion` / `minPluginVersion` / `features`; the plugin reads `pctx capabilities --json`. Supported contract range is `1..2`. Newer contract → refuse bind/init and ask to upgrade plugin; legacy (no manifest/no capabilities) → basic compat mode and auto-recall fallback; review UI hidden unless `knowledge.review` capability exists. Unknown file layouts are not parsed.
-- Binding never copies or moves user data. A Release install creates a new version directory; the `projects/` migration checkbox is on by default and copies the current Hub's `projects/` to the new directory while leaving the old Hub untouched. In-place Seed migration is not implemented.
+| | |
+|---|---|
+| **插件仓库** | <https://github.com/inner-purity/dsh-agenthub> |
+| **配套 Seed** | <https://github.com/inner-purity/AgentHub-Seed> |
+| **插件维护说明** | [MAINTAINING.md](MAINTAINING.md) |
+| **Seed 文档** | [README](https://github.com/inner-purity/AgentHub-Seed/blob/main/README.md) · [DEVELOPMENT](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md) |
 
-## Dynamic binding in code
+## 这是什么
 
-`apply()` calls `applyHubBinding(config)` before installing tools/hooks. Binding changes update the shared `config.hubPath/pctxPath` at runtime, write the binding file, and clear curator timers/locks; all pctx calls already pass `--hub <hubPath>`. A failed bind (invalid seed or unsupported contract) leaves the previous config and binding unchanged.
+`dsh-agenthub` 是 AgentHub Seed 的 **DSH Host + Web Client 薄适配层**。它让 DeepSeek Harness 里的 Agent 能够：
 
-## Tools
+- 自动获得当前工作区对应项目的简要上下文；
+- 通过工具召回、写入和整理项目经验；
+- 在 DSH 的 AgentHub 页面审阅知识、编辑条目、让 AI 协助优化；
+- 绑定已有 Seed，或从 GitHub Release 安装新的 Seed 版本；
+- 查看兼容的 DSH 插件版本并下载对应 zip。
 
-| Tool | Reads / writes | Purpose |
+它 **不内置 Seed、不存项目数据、不绑定某个具体 IDE/模型**。项目资料、知识、证据仍保存在你的本地 Hub 目录中，可读、可 grep、可 diff、可备份。
+
+**适合：** 希望多个会话、多个 Agent 共用项目资料；希望经验有候选/已验证状态；希望数据留在本地文件系统。  
+**不负责：** 云同步、团队权限系统、语义向量检索、自动修改你的项目源码。
+
+## 架构与工作原理
+
+```mermaid
+flowchart LR
+  U["用户 / Agent"] --> D["DeepSeek Harness"]
+  D --> P["dsh-agenthub 插件"]
+  P -->|"pctx CLI"| C["pctx 确定性引擎"]
+  P -->|"读写"| H["DSH_HOME 本地侧车<br/>绑定 / 策略 / 缓存 / 日志"]
+  C --> S["AgentHub Seed<br/>规范 / 模板 / 适配器"]
+  C --> K["projects/{id}<br/>项目资料 / 经验 / 证据"]
+  P -->|"版本索引 / 下载"| G["GitHub Releases"]
+```
+
+一轮对话的典型流程：
+
+1. DSH 把当前工作区交给插件；插件用 `pctx resolve` 判断它属于哪个项目。
+2. 插件注入简短项目上下文；符合条件时只自动召回 **verified** 经验。
+3. Agent 可调用 `agenthub_recall`、`agenthub_remember` 等工具；写入的经验默认进入 `candidate` 待审。
+4. 每轮对话末尾可确认是否沉淀；若开启 curator，DSH 的模型只会生成候选，不会直接写成已验证。
+5. 你在 AgentHub 页面完成审阅、编辑、AI 优化和生命周期操作。
+
+### 插件与 Seed 的关系
+
+```mermaid
+flowchart TB
+  P["dsh-agenthub<br/>DSH 适配插件"]
+  S["AgentHub Seed<br/>文件契约 + pctx + 模板"]
+  H["Hub 实例<br/>Seed + projects/ + 本地绑定"]
+  PR["Plugin Release<br/>dsh-v*"]
+  SR["Seed Release<br/>seed-v*"]
+  P -->|"安装 / 绑定"| H
+  S -->|"提供内容"| H
+  P -->|"调用 pctx / 读取 seed.json"| S
+  S -->|"contractVersion / features"| P
+  P --> PR
+  S --> SR
+```
+
+| | `dsh-agenthub` | AgentHub Seed |
 |---|---|---|
-| `agenthub_context` | read-only | manifest, card, entry skill, knowledge counts |
-| `agenthub_recall` | read-only | recall `knowledge/{entries,inbox}` by keywords (status shown) |
-| `agenthub_remember` | writes one file | write a lesson; candidate by default, verified only when confirmed/tested |
-| `agenthub_bootstrap` | writes project package + adapters | `pctx new` for cwd after user asks |
-| `agenthub_curate` | writes candidates via LLM curator | immediately drain `cache/curation-queue` (normal auto-run after a turn) |
+| 职责 | DSH 适配、页面、hooks、工具、Seed/插件版本管理 | 文件格式、`pctx` 引擎、规范、模板、适配器 |
+| 版本 | `dsh-v<version>` | `seed-v<version>` |
+| 兼容依据 | 支持的 `contractVersion` 范围 | `seed.json` 的 `contractVersion` 与 `features` |
+| 数据 | 不存项目数据；只在 `DSH_HOME` 存绑定/策略/缓存/日志 | Hub 中的项目资料与经验；发布包不包含 `projects/` |
 
-Knowledge lifecycle is on the `pctx` CLI: `remember` has near-duplicate blocking (`--allow-duplicate` to force), `recall` defaults to verified+candidate only (`--min-score`, `--status`), plus `promote`, `reject`, `stale`, `merge`.
+**兼容规则：** 插件声明支持的契约范围，Seed 声明自己的 `contractVersion` 和 `features`。同一契约内可以增功能；未知功能应降级隐藏；破坏性接口变化才升契约。当前支持契约 **1..2**。
 
-## Web Client / `/agenthub` command
+## 在 DSH 中如何使用
 
-- Full-height two-pane workspace: fixed project rail on the left (workspace selector, project list with verified/candidate counts, Hub/Seed status, connect button) and an independently scrolling content area on the right with three focused tabs: **概览 / 知识 / 设置**.
-- Overview: selected project header, three stat cards (verified / candidate / queued), primary actions (view card, validate, review, recall), project info grid, conditional card/validation previews.
-- Knowledge: sub-tabs **审阅 / 经验召回**. Filters: a **title search** (case-insensitive substring over candidate/verified/recall titles) and a **searchable tag picker** replacing the native select. The tag picker lists all tags on focus, filters by substring first and then by an in-order fuzzy fallback (`etp` → `EtherCATPLC`), supports Enter to choose the first match and Esc to close, highlights the active tag, and includes 全部标签. Title + tag filters are AND-combined and reset pagination. Pagination is 4 items per page. Review cards show a 2-line body preview plus confidence/kind/id and **通过沉淀 / 合并到所选 / 拒绝**; full body and source are in “查看完整正文与来源”. Verified items show title/tags/a 2-line preview and are **collapsed per entry**; expand “展开全部内容与来源” at the bottom to read the full body + source. They offer **编辑 / AI 优化** and **标记过期**. Recall uses a focused search field + result cards.
-- **Authoring/editing**: “新增经验” opens a right-side editor for title / kind (custom category allowed) / confidence (fixed dropdown: 低/中/高/绝对可信) / comma-separated tags / Markdown body. The same editor opens for any candidate or verified entry. Save writes via `pctx edit` (status preserved); a candidate can be saved-and-approved (`promote`). A new entry can be saved as candidate or directly verified.
-- **AI model selection**: the editor loads available provider/model routes from the running DSH LLM service (`listProviders` + `listModels`) and shows them in a selector. Only routes the current user actually has configured are listed; the list refreshes each time the editor opens. The choice is remembered locally. `knowledge-assist` receives the chosen provider/model and rejects unavailable choices. The edited entry's message/proposal is shown; nothing is saved until the user clicks save.
-- **AI optimization discussion**: inside the editor (existing entries only, requires `knowledge.assist` capability) the user chats with AI. The host returns a message plus a proposed full set of fields; the proposal only updates the form. Nothing is written to Markdown until the user clicks save. AI never changes status itself.
-- **Workspace → project binding**: the sidebar has a “项目绑定” selector with `自动匹配（按目录）` plus every Hub project. Manual binding is stored in `%DSH_HOME%/agenthub-workspaces.json` (separate from `agenthub.json`, scoped by Hub path, longest workspace-path prefix wins), so deleting/re-creating a DSH workspace at the same folder path keeps it; binding a new path is explicit. Manual aliases never edit `project.yaml.root`, knowledge, or other Seed files. `resolveProject` consults the binding for state, auto-recall/capture/curator, tools, project prompt and `/agenthub`; overview shows `手动绑定` and the separately computed directory auto-match. Selecting `自动匹配` removes the alias.
-- **Per-turn knowledge-capture prompt**: the `conversation.chat.turnTail` slot shows a card at the end of each latest handled turn: 本次不沉淀 / 本次沉淀 / 本会话持续沉淀 / 本会话始终不沉淀. Default policy is `ask`; an unanswered turn is not queued and is marked skipped when the next turn arrives. After a decision, the card shows the outcome and a “本会话沉淀” select (每轮询问 / 持续沉淀 / 始终不沉淀) to change the session policy for subsequent turns. Policy/outcomes live in `%DSH_HOME%/agenthub-sessions.json`; pending turn content is memory-only until saved, and `off/never` never deletes already queued items or existing candidates.
-- **GitHub Release version manager**: Settings lists Seed releases from an official or custom `owner/repo` (`seed-releases`), shows `seedVersion` / `contractVersion` / features and compatibility; `seed-install-release` resolves a pinned tag, verifies the release asset sha256 + contract, installs into a new empty directory (default `~/AgentHub-Seeds/v<version>`) and optionally copies the current Hub's `projects/` without changing the old Hub. Plugin releases are listed by `plugin-releases` with `supportedContracts` and zip download links; the plugin never self-replaces — install a chosen version through DSH plugin management. Release tags/artifacts are built by each repository's `.github/workflows/release.yml`; tags are immutable.
-- **Stable discovery (API-free primary)**: each repository keeps a static `release-index.json` on `main`, updated by its release workflow. The host reads it from `raw.githubusercontent.com` (then `master`, then jsDelivr) and stores the last good copy in `~/.dsh/agenthub-release-cache.json` as an offline fallback. The GitHub REST API is only a fallback when the index and cache are unavailable. Install tries the Release asset (SHA256 verified), then falls back to the GitHub tag source archive from codeload when the asset download is unavailable; both paths verify the extracted Seed version/contract. `GITHUB_TOKEN`/`GH_TOKEN` takes precedence; otherwise the host reads an existing `github.com` entry from the Git credential helper (non-interactive) for authenticated requests. API release metadata is cached for 5 minutes.
-- Settings: current Hub/Seed/binding summary; **切换到已有 Seed** (path + 校验并绑定 in one panel, with an explicit no-file-changes explanation); **安装新 Seed (GitHub Releases)** with official-repo default/reset hint, target directory hint, default-on migration copy preview, version picker and installer; and DSH plugin release list/download links with the same official-repo default/reset hint. Actions call `POST /api/dsh-agenthub/knowledge-action` / `hub-bind` / `seed-releases` / `seed-install-release` / `plugin-releases`.
-- Host routes: `POST /api/dsh-agenthub/{state,validate,card,recall,review,knowledge-action,knowledge-create,knowledge-edit,knowledge-assist,model-options,workspace-bind,turn-kb-state,turn-kb-action,seed-releases,seed-install-release,plugin-releases,bootstrap,hub-state,hub-bind,hub-init}`.
-- The AI editor/optimizer uses the provider/model selected in the `model-options` list (falling back to the provider/model route captured from the most recent `agent/pre-step`). The curator uses the same underlying `ctx.llm.stream`, with a separate editor prompt. AI proposals are advisory and never write files directly.
-- `/agenthub`: `help`, `list`, `context`, `validate [project]`, `recall <keywords>`, `bootstrap <id> [name...]`, `curate`.
+### 1. 安装插件
 
-## Automatic hooks
+1. 从本仓库的 [Releases](https://github.com/inner-purity/dsh-agenthub/releases) 下载 `dsh-agenthub-<version>.zip`，交给 DSH 的插件管理安装；本地开发也可以把插件目录交给 DSH 加载。
+2. 在插件管理里启用，必要时刷新/重载 DSH。
+3. 打开左侧 **AgentHub**，或直接输入 `/agenthub`。
 
-- **Auto-recall** (`agent/pre-step`): new user-role messages → English tokens + Chinese bigrams → `pctx recall <project> <query> --status verified --min-score autoRecallMinScore`. Only **verified** hits over the threshold are injected (synthetic user message `source.kind='agenthub-recall'`, `form='recall'`). Candidates are NOT auto-injected; use `agenthub_recall` explicitly to see them. Deduplicated by message id.
-- **Queue only** (`agent/turn-stopping`): every non-trivial top-level turn is handled by the session policy: `ask` stages it in host memory only (no `curation-queue` entry until the user chooses 本次沉淀/持续沉淀); `auto` appends to `projects/<id>/cache/curation-queue/<timestamp>.json` (user/assistant excerpt, session ids) and schedules the curator; `off` drops it. **No direct knowledge write.** A new turn supersedes an unanswered pending prompt (previous outcome = skipped).
-- **LLM curator**: `curatorDelayMs` after turn end, `ctx.llm.stream` using the current Session's provider/model reads up to `curatorBatch` queue files plus existing knowledge titles, returns strict JSON `{"entries":[...]}` (max 2). Entries are written via `pctx remember --status candidate` (dedupe blocks duplicates). Queue files are removed after successful processing; failures leave them for retry. `/agenthub curate` or the `agenthub_curate` tool triggers it immediately.
-- `autoCapture=false` stops queueing; `curator=false` stops automatic processing (manual curate still works); `autoRecall=false` disables auto recall.
+### 2. 准备 Seed
 
-Requires a bound Hub folder (or configured `hubPath`). The Seed's `pctx` CLI requires Python 3.8+ with PyYAML; see the runtime section below. The plugin does not store data in DSH itself and never touches project runtime systems.
+首次使用有两个入口，都在 **AgentHub → 设置**：
 
-## Runtime and cross-device behavior
+- **切换到已有 Seed**：选择本机已有的 Seed 根目录（包含 `seed.json`、`hub.yaml`）。只是校验并写入绑定，不会下载、复制或修改文件。
+- **安装新 Seed（GitHub Releases）**：从官方仓库 `inner-purity/AgentHub-Seed` 或自定义 GitHub 仓库读取版本，安装到新目录并自动切换。默认勾选“迁移当前项目”，会把旧 Hub 的 `projects/` 复制到新版本，旧 Hub 保持原样。
 
-- **Python auto-discovery**: DSH often ships a Python runtime under `%DSH_HOME%/dsh-runtimes/*/dependencies/python` (Windows `python.exe`; POSIX `bin/python3` / `bin/python`). The plugin probes and prefers it, so a new device normally needs no separately installed Python. Override order: `AGENTHUB_PYTHON` env → plugin config `python` → DSH bundled runtime → `py -3` on Windows → `python3` / `python` on PATH. Each candidate is verified with `import yaml` before use.
-- **Failure UX**: if no interpreter works, Settings shows `运行环境异常` with the candidates tried and an actionable installation hint (`<python> -m pip install pyyaml`). `pythonArgs` is paired with an explicit `python` config; the auto path supplies its own safe defaults.
-- **No external archive tools**: Seed ZIP/extracted tag archives are unpacked in-process by Node (`zlib`), with path-traversal, symlink, CRC and size checks; no `tar`, `unzip` or PowerShell is required. `git` is optional and only used for credential-helper token lookup.
-- **User-specific data**: sidecars live under DSH_HOME (`agenthub.json`, `agenthub-workspaces.json`, `agenthub-sessions.json`, `agenthub-release-cache.json`). JSON writes are atomic and keep the previous valid content as `<file>.bak`. `agenthub.log` is UTF-8 **with BOM** (so Windows PowerShell 5.1 / editors detect Chinese correctly), rotated at 2 MB (`agenthub.log.1`); tokens and user-home paths are redacted and no prompt/knowledge bodies are logged. Child-process stderr is decoded as UTF-8 first and falls back to GB18030/GBK/Windows-1252, so Python/OS errors are readable instead of mojibake.
-- **Paths**: no machine-specific absolute paths are baked into the plugin; hub paths are binding data and support `~` expansion. A binding copied from another device whose path is missing is reported explicitly (and may fall back to the configured `hubPath`); workspace path matching is case-folded only on Windows.
+### 3. 选择工作区
 
-## Not in v0.5
+在侧栏选择 DSH 工作区。插件会按项目配置自动匹配项目；也可以在“项目绑定”中手动指定。手动绑定只保存在 DSH profile，不修改 Seed 的项目文件。
 
-- No in-place Seed upgrade/migration executor; versioned Release install creates a new directory and copies `projects/` by default (old Hub kept). Existing non-empty target directories are never overwritten.
-- No embedding/semantic retrieval or feedback reranking (lexical + threshold only).
-- No review/promote UI for other editors (CLI only); no candidate edit/diff preview.
-- No direct ingestion of already-finished sessions.
-- No in-place migration of an existing Hub to a new Seed version; install a new version directory and let the installer copy `projects/` (or keep the old Hub bound).
-- No automatic plugin self-upgrade/downgrade; plugin version downloads are links and DSH plugin management performs installation.
+### 4. 页面与工具
 
-## Config (row `dsh-agenthub`)
+- **概览**：当前项目、知识统计、快捷操作、项目信息。
+- **知识**：审阅候选、查看已验证经验、召回搜索；支持新增/编辑、AI 优化建议、通过/合并/拒绝/过期。
+- **设置**：当前 Hub 与运行环境、Seed 版本管理、插件版本列表。
+- 每轮对话末尾的卡片可决定是否沉淀本轮知识；默认不自动写入。
+- Agent 工具：`agenthub_context`、`agenthub_recall`、`agenthub_remember`、`agenthub_bootstrap`、`agenthub_curate`。
+- 斜杠命令：`/agenthub help | list | context | validate [project] | recall <keywords> | bootstrap <id> [name] | curate`。
 
-| key | default | meaning |
+> 开启 AI curator / AI 优化时，相关对话文本会发送给你在 DSH 中配置的模型服务；知识文件和项目代码仍保留在本地。
+
+## 运行环境
+
+- Seed 的 `pctx` 需要 **Python 3.9+ 与 PyYAML**。
+- 插件会自动优先使用 **DSH 自带的 Python runtime**，一般不需要另外安装 Python。
+- 回退顺序：`AGENTHUB_PYTHON` → 插件配置 `python` → DSH 自带 runtime → Windows `py -3` → PATH 中的 `python3` / `python`。
+- 找不到解释器时，“运行环境”会显示实际原因和安装建议，不会只报一个模糊的 `python` 错误。
+- 安装 Seed 的解压由 Node 内置 `zlib` 完成，不依赖 `tar`、`unzip` 或 PowerShell；`git` 仅用于可选的 GitHub 凭据助手。
+
+## 目录结构
+
+```text
+dsh-agenthub/
+├── index.js                  # Host 插件：工具、hooks、路由、Seed/插件管理
+├── client.js                 # Web Client：AgentHub 页面与样式
+├── cordis.patch.yml          # DSH bundle 声明与默认配置
+├── locale/                   # 界面文案
+├── icon.svg                  # 插件图标
+├── README.md                 # GitHub 展示页（本文件）
+├── MAINTAINING.md            # 功能/架构/维护说明
+├── release-index.json        # 静态版本索引（由发布 workflow 更新）
+├── scripts/
+│   ├── package_plugin_release.py
+│   └── update_release_index.py
+└── .github/workflows/release.yml
+```
+
+DSH 侧的本地文件（不是插件源码，也不会提交到仓库）：
+
+```text
+%DSH_HOME%/
+├── agenthub.json                 # 当前 Hub 绑定
+├── agenthub-workspaces.json      # 工作区 → 项目手动别名
+├── agenthub-sessions.json        # 每会话知识沉淀策略/结果
+├── agenthub-release-cache.json   # 上次成功读取的版本索引
+├── agenthub.log                  # 插件日志（UTF-8 BOM，2 MB 轮转）
+├── agenthub.json.bak 等          # 上一份 JSON 的备份
+└── dsh-runtimes/...              # DSH 自带 Python（若已提供）
+```
+
+## 常用配置
+
+完整配置、路由、维护与发布流程见 [MAINTAINING.md](MAINTAINING.md)。
+
+| 配置 | 默认 | 说明 |
 |---|---|---|
-| `hubPath` | `~/Documents/AgentHub` | fallback Hub root; user binding file overrides |
-| `pctxPath` | `<hubPath>/tools/pctx/pctx.py` | pctx entry script; derived on binding switch |
-| `officialSeedRepo` | `inner-purity/AgentHub-Seed` | GitHub repo used by the Seed Release picker |
-| `officialPluginRepo` | `inner-purity/dsh-agenthub` | GitHub repo used by the plugin Release picker |
-| `seedSources` | GitHub/Gitee (URL empty) | legacy direct-ZIP sources; not shown in Settings and only used by the compatibility `hub-init` route |
-| `python` / `pythonArgs` | auto (DSH bundled → PATH) / `[]` | optional explicit Python interpreter; `AGENTHUB_PYTHON` also works |
-| `promptInjection` | `true` | per-agent project context section |
-| `tools` | `true` | register the 5 tools |
-| `maxRecall` | `8` | `agenthub_recall` default limit |
-| `autoRecall` | `true` | per-user-message verified-only recall |
-| `autoRecallLimit` | `3` | top entries injected |
-| `autoRecallSnippet` | `300` | snippet chars per entry |
-| `autoRecallTimeoutMs` | `6000` | pctx timeout |
-| `autoRecallMinScore` | `4` | minimum recall score for auto injection |
-| `autoRecallQueryTerms` | `12` | max query tokens (English tokens + Chinese bigrams) |
-| `autoCapture` | `true` | queue non-trivial turns (no direct write) |
-| `autoCaptureTimeoutMs` | `8000` | legacy/pctx timeout setting |
-| `curator` | `true` | auto-run LLM curator after turn |
-| `curatorDelayMs` | `8000` | idle delay before curator |
-| `curatorBatch` | `3` | max queue files per curator run |
-| `curatorTimeoutMs` | `45000` | LLM call timeout |
-| `curatorMaxEntries` | `2` | max candidates from one run |
-| `client` | `true` | Web routes/panel + `/agenthub` command |
+| `hubPath` | `~/Documents/AgentHub` | 未找到绑定文件时的 Hub 目录；支持 `~` |
+| `python` | 自动 | 可选：显式 Python 解释器；`AGENTHUB_PYTHON` 也可 |
+| `autoRecall` | `true` | 每轮自动召回已验证经验 |
+| `autoCapture` | `true` | 让每轮末尾选择是否沉淀知识 |
+| `curator` | `true` | 由 DSH 当前模型生成候选知识 |
+| `officialSeedRepo` | `inner-purity/AgentHub-Seed` | Seed Release 官方仓库 |
+| `officialPluginRepo` | `inner-purity/dsh-agenthub` | 插件 Release 官方仓库 |
 
-## Install / reload
+## 数据与安全
 
-Use Plugin Manager / `plugin_manager install_bundle` with the absolute path of the folder containing this README.
-After editing files, call `plugin_manager set_plugin` on `include:dsh-agenthub` with `enabled:true`; client changes reach open pages through Client HMR.
+- 项目数据只在你的 Hub 目录；插件侧车文件在 `DSH_HOME`。
+- JSON 侧车写入是原子的，并保留 `<file>.bak`；损坏时读取器会尝试备份。
+- 日志做 token/密码形态脱敏和用户主目录替换，不记录 prompt 或知识正文。
+- Seed 安装目标是新目录或空目录，不覆盖非空目录；`projects/` 迁移默认复制，不改动旧 Hub。
+- 插件不会自动替换自身；升级/降级由 DSH 插件管理完成。
+- 公共仓库的版本读取优先使用仓库内静态 `release-index.json`，GitHub API 只是回退；私有仓库可用 `GITHUB_TOKEN` 或 Git 凭据。
 
-## Security / failure behavior
+## 相关链接
 
-- Only sessions whose cwd resolves to a Hub project get context/tools/queue.
-- pctx/LLM failures never block a turn; auto-recall failures return the original decision; queue stays on curator failure.
-- `agenthub_bootstrap` refuses an already-registered directory. `pctx remember` never overwrites an existing id.
+- [AgentHub Seed 仓库](https://github.com/inner-purity/AgentHub-Seed)
+- [AgentHub Seed README](https://github.com/inner-purity/AgentHub-Seed/blob/main/README.md)
+- [AgentHub Seed 开发与维护手册](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md)
+- [dsh-agenthub Releases](https://github.com/inner-purity/dsh-agenthub/releases)
+- [维护说明](MAINTAINING.md)
+
+## License
+
+当前仓库尚未声明许可证；对外分发前请先确认并补充 `LICENSE`。
