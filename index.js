@@ -53,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.8';
+const PLUGIN_VERSION = '0.5.9';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;

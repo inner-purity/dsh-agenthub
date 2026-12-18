@@ -188,4 +188,4 @@ flowchart LR
 
 ## License
 
-当前仓库尚未声明许可证；对外分发前请先确认并补充 `LICENSE`。
+本项目采用 [MIT License](LICENSE)。

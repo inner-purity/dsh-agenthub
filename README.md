@@ -1,22 +1,33 @@
 # dsh-agenthub
 
-**DeepSeek Harness 的 AgentHub 适配插件：把本地项目上下文、经验与确定性工具带给 Agent。**
+**AgentHub 在 DeepSeek Harness 里的插件。**
+
+[AgentHub](https://github.com/inner-purity/AgentHub-Seed) 是一个给 AI 编程 Agent 共用的本地项目上下文与经验库。`dsh-agenthub` 把它接入 DSH，让 Agent 使用项目上下文、召回经验、沉淀和审阅知识，并管理 Seed 版本。
 
 [![Release](https://img.shields.io/github/v/release/inner-purity/dsh-agenthub?label=release&style=flat-square)](https://github.com/inner-purity/dsh-agenthub/releases)
 [![Seed](https://img.shields.io/badge/Seed-AgentHub--Seed-24292f?style=flat-square)](https://github.com/inner-purity/AgentHub-Seed)
-
-> 项目事实留在本地文件；Agent 通过 `pctx` 读取、检索和沉淀经验；DSH 负责对话、模型与工具调度。
+[![License](https://img.shields.io/github/license/inner-purity/dsh-agenthub?style=flat-square)](https://github.com/inner-purity/dsh-agenthub/blob/main/LICENSE)
 
 | | |
 |---|---|
 | **插件仓库** | <https://github.com/inner-purity/dsh-agenthub> |
-| **配套 Seed** | <https://github.com/inner-purity/AgentHub-Seed> |
+| **AgentHub Seed** | <https://github.com/inner-purity/AgentHub-Seed> |
 | **插件维护说明** | [MAINTAINING.md](MAINTAINING.md) |
-| **Seed 文档** | [README](https://github.com/inner-purity/AgentHub-Seed/blob/main/README.md) · [DEVELOPMENT](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md) |
+| **AgentHub 文档** | [README](https://github.com/inner-purity/AgentHub-Seed/blob/main/README.md) · [MAINTAINING](https://github.com/inner-purity/AgentHub-Seed/blob/main/MAINTAINING.md) · [DEVELOPMENT](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md) |
 
-## 这是什么
+## AgentHub 是什么
 
-`dsh-agenthub` 是 AgentHub Seed 的 **DSH Host + Web Client 薄适配层**。它让 DeepSeek Harness 里的 Agent 能够：
+AgentHub 把你的项目资料、经验和证据放进一个本地 Hub，让不同的 Agent 和 IDE 可以共用同一份上下文：
+
+- 项目按 `projects/<id>/` 组织，包含文档、skills、证据、场景与知识；
+- 经验分为 `candidate`、`verified`、`stale`、`superseded` 等状态，候选经过审阅才会成为已验证；
+- 任务规则、模板和 `pctx` 命令行引擎由 AgentHub Seed 提供。
+
+从 [AgentHub README](https://github.com/inner-purity/AgentHub-Seed/blob/main/README.md) 开始了解，手动维护见 [AgentHub MAINTAINING](https://github.com/inner-purity/AgentHub-Seed/blob/main/MAINTAINING.md)。
+
+## 这个插件做什么
+
+`dsh-agenthub` 让 DeepSeek Harness 里的 Agent 能够：
 
 - 自动获得当前工作区对应项目的简要上下文；
 - 通过工具召回、写入和整理项目经验；
@@ -24,10 +35,7 @@
 - 绑定已有 Seed，或从 GitHub Release 安装新的 Seed 版本；
 - 查看兼容的 DSH 插件版本并下载对应 zip。
 
-它 **不内置 Seed、不存项目数据、不绑定某个具体 IDE/模型**。项目资料、知识、证据仍保存在你的本地 Hub 目录中，可读、可 grep、可 diff、可备份。
-
-**适合：** 希望多个会话、多个 Agent 共用项目资料；希望经验有候选/已验证状态；希望数据留在本地文件系统。  
-**不负责：** 云同步、团队权限系统、语义向量检索、自动修改你的项目源码。
+它不内置 Seed，也不保存项目数据；项目资料与经验仍在你的本地 Hub 中。它也不负责云同步、团队权限、语义向量检索或修改你的项目源码。
 
 ## 架构与工作原理
 
@@ -179,4 +187,4 @@ DSH 侧的本地文件（不是插件源码，也不会提交到仓库）：
 
 ## License
 
-当前仓库尚未声明许可证；对外分发前请先确认并补充 `LICENSE`。
+本项目采用 [MIT License](LICENSE)。

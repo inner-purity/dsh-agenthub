@@ -1,7 +1,8 @@
 {
   "name": "@local/dsh-agenthub",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "AgentHub bridge for DeepSeek Harness: dynamic Hub binding, Seed initialization and version compatibility, project context, verified-only auto recall, LLM curation, knowledge review and agenthub tools.",
   "exports": {
@@ -17,7 +18,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "MAINTAINING.md"
+    "MAINTAINING.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
