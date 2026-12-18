@@ -1,6 +1,6 @@
 # dsh-agenthub
 
-AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.4).
+AgentHub bridge for DeepSeek Harness (Host + Web Client, v0.5.5).
 
 The local AgentHub owns all data, rules and the `pctx` CLI. This plugin is a thin adapter. It does **not** bundle a Seed.
 
@@ -60,7 +60,7 @@ Requires a bound Hub folder (or configured `hubPath`). The Seed's `pctx` CLI req
 - **Python auto-discovery**: DSH often ships a Python runtime under `%DSH_HOME%/dsh-runtimes/*/dependencies/python` (Windows `python.exe`; POSIX `bin/python3` / `bin/python`). The plugin probes and prefers it, so a new device normally needs no separately installed Python. Override order: `AGENTHUB_PYTHON` env → plugin config `python` → DSH bundled runtime → `py -3` on Windows → `python3` / `python` on PATH. Each candidate is verified with `import yaml` before use.
 - **Failure UX**: if no interpreter works, Settings shows `运行环境异常` with the candidates tried and an actionable installation hint (`<python> -m pip install pyyaml`). `pythonArgs` is paired with an explicit `python` config; the auto path supplies its own safe defaults.
 - **No external archive tools**: Seed ZIP/extracted tag archives are unpacked in-process by Node (`zlib`), with path-traversal, symlink, CRC and size checks; no `tar`, `unzip` or PowerShell is required. `git` is optional and only used for credential-helper token lookup.
-- **User-specific data**: sidecars live under DSH_HOME (`agenthub.json`, `agenthub-workspaces.json`, `agenthub-sessions.json`, `agenthub-release-cache.json`). JSON writes are atomic and keep the previous valid content as `<file>.bak`. `agenthub.log` is rotated at 2 MB (`agenthub.log.1`); tokens are redacted and no prompt/knowledge bodies are logged.
+- **User-specific data**: sidecars live under DSH_HOME (`agenthub.json`, `agenthub-workspaces.json`, `agenthub-sessions.json`, `agenthub-release-cache.json`). JSON writes are atomic and keep the previous valid content as `<file>.bak`. `agenthub.log` is UTF-8 **with BOM** (so Windows PowerShell 5.1 / editors detect Chinese correctly), rotated at 2 MB (`agenthub.log.1`); tokens and user-home paths are redacted and no prompt/knowledge bodies are logged. Child-process stderr is decoded as UTF-8 first and falls back to GB18030/GBK/Windows-1252, so Python/OS errors are readable instead of mojibake.
 - **Paths**: no machine-specific absolute paths are baked into the plugin; hub paths are binding data and support `~` expansion. A binding copied from another device whose path is missing is reported explicitly (and may fall back to the configured `hubPath`); workspace path matching is case-folded only on Windows.
 
 ## Not in v0.5

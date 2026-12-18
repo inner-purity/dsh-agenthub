@@ -53,7 +53,7 @@ const DEFAULTS = {
   ],
 };
 
-const PLUGIN_VERSION = '0.5.4';
+const PLUGIN_VERSION = '0.5.5';
 // Contract versions this plugin understands. Unknown/newer Seeds are not parsed;
 // older ones within this range use feature flags to degrade gracefully.
 const MIN_SUPPORTED_CONTRACT = 1;
@@ -88,6 +88,7 @@ function sha256Bytes(buffer) {
 // redacted defensively in case an error string contains credentials.
 // ---------------------------------------------------------------------------
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
+let logBomCheckedPath = '';
 
 function redactSensitive(value) {
   let s = String(value ?? '');
@@ -98,13 +99,34 @@ function redactSensitive(value) {
   return s;
 }
 
-function sanitizeLogField(value, max = 1600) {
+function sanitizeLogField(value, max = 4000) {
   let s = redactSensitive(String(value ?? ''));
   const home = os.homedir();
   if (home) {
     for (const variant of new Set([home, home.replace(/\\/g, '/')])) s = s.split(variant).join('~');
   }
   return s.replace(/\s*\r?\n\s*/g, ' | ').slice(0, max);
+}
+
+/**
+ * Child processes on Windows can emit UTF-8 (pctx explicitly reconfigures its
+ * streams) or the system code page (Python startup / interpreter errors, most
+ * commonly GBK on Chinese Windows). Decode strict UTF-8 first, then fall back
+ * to common Windows encodings so error text is not shown as mojibake.
+ */
+function decodeProcessOutput(value) {
+  if (!Buffer.isBuffer(value)) return String(value ?? '');
+  if (value.length === 0) return '';
+  try {
+    if (value.length >= 2 && value[0] === 0xFF && value[1] === 0xFE) return new TextDecoder('utf-16le').decode(value.subarray(2));
+    if (value.length >= 2 && value[0] === 0xFE && value[1] === 0xFF) return new TextDecoder('utf-16be').decode(value.subarray(2));
+    return new TextDecoder('utf-8', { fatal: true }).decode(value);
+  } catch {
+    for (const enc of ['gb18030', 'gbk', 'windows-1252']) {
+      try { return new TextDecoder(enc).decode(value); } catch { /* try next encoding */ }
+    }
+    return value.toString('utf8');
+  }
 }
 
 function pluginLogPath() {
@@ -122,8 +144,22 @@ function appendPluginLog(level, event, detail = '') {
         try { renameSync(p, old); } catch { /* rotation is best effort */ }
       }
     } catch { /* first log line / stat unavailable */ }
+    // Windows PowerShell 5.1 / some editors need a UTF-8 BOM to detect the
+    // encoding; all plugin-written log text is UTF-8.
+    let prefix = '';
+    try {
+      if (!existsSync(p)) {
+        prefix = '\uFEFF';
+        logBomCheckedPath = p;
+      } else if (logBomCheckedPath !== p) {
+        const existing = readFileSync(p);
+        const hasBom = existing.length >= 3 && existing[0] === 0xEF && existing[1] === 0xBB && existing[2] === 0xBF;
+        if (!hasBom) writeFileSync(p, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), existing]));
+        logBomCheckedPath = p;
+      }
+    } catch { /* if an editor holds the file open, still append the line */ }
     const line = `[${new Date().toISOString()}] [${String(level || 'info').toUpperCase()}] ${sanitizeLogField(event, 120)}${detail ? ' · ' + sanitizeLogField(detail) : ''}\n`;
-    appendFileSync(p, line, { encoding: 'utf8', mode: 0o600 });
+    appendFileSync(p, prefix + line, { encoding: 'utf8', mode: 0o600 });
   } catch {
     // Logging must never break a tool call or the plugin apply phase.
   }
@@ -929,12 +965,12 @@ function probePythonCandidate(candidate) {
           timeout: 5000,
           windowsHide: true,
           maxBuffer: 64 * 1024,
-          encoding: 'utf8',
+          encoding: 'buffer',
           env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
         },
         (error, stdout, stderr) => {
-          const out = String(stdout ?? '');
-          const err = String(stderr ?? '').trim();
+          const out = decodeProcessOutput(stdout);
+          const err = decodeProcessOutput(stderr).trim();
           if (error) {
             let reason = '';
             if (error.code === 'ENOENT') reason = '找不到可执行文件';
@@ -1024,16 +1060,17 @@ async function runPctx(config, args, timeoutMs = 30000) {
           timeout: timeoutMs,
           windowsHide: true,
           maxBuffer: 8 * 1024 * 1024,
-          encoding: 'utf8',
+          encoding: 'buffer',
           env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
         },
         (error, stdout, stderr) => {
           let code = 0;
           if (error) code = typeof error.code === 'number' ? error.code : 1;
-          const errText = String(stderr ?? '').trim();
+          const outText = decodeProcessOutput(stdout);
+          const errText = decodeProcessOutput(stderr).trim();
           resolve({
             code,
-            stdout: String(stdout ?? ''),
+            stdout: outText,
             stderr: errText || (error ? String(error.message ?? error) : ''),
             error: error ? String(error.message ?? error) : null,
           });
