@@ -1615,7 +1615,7 @@ function installProjectPrompt(ctx, config) {
         '- Tools: agenthub_context, agenthub_recall, agenthub_remember, agenthub_bootstrap, agenthub_curate.',
         '- Knowledge style: prefer ONE compact theme-level lesson over many narrow entries; merge related conclusions/boundaries into one body. Title <=40 chars (no project prefix/date/parentheses); triggers 2-5 short search terms; topics 1-3 high-level tags; keep class names, commands and details in the body.',
         `- Follow ${pack}/project.yaml safety, and verify facts against code and evidence.`,
-        `- Before modifying the Seed/Hub, read ${config.hubPath}/DEVELOPMENT.md; after changing Seed rules, pctx, templates or the plugin, update its version record and maintenance sections before finishing.`,
+        `- Before modifying the Seed/Hub, read ${config.hubPath}/DEVELOPMENT.md; after changing Seed rules, pctx, templates or the plugin, update the affected design/maintenance sections and the "未发布变更" log. Do NOT bump version numbers, create tags, push, or publish a release unless the user explicitly asks to release.`,
       ].filter(Boolean);
       const sp = agent.ctx?.systemPrompt
         ?? (typeof agent.ctx?.get === 'function' ? agent.ctx.get('systemPrompt') : undefined)

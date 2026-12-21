@@ -170,19 +170,22 @@ flowchart LR
 
 ## 6. Seed / 插件兼容和发布流程
 
+> **发布授权（用户要求，2026-12-21）：改完 ≠ 发布。** 平时修 bug、加功能、改文档后只做本地改动与验证（可本地 commit）；**不要自行升 `package.json.version` / `PLUGIN_VERSION`、打 tag、push main、触发 GitHub Release 或更新 `release-index.json`**。只有用户明确说“发布 / 发版 / 推送 / Release”时才执行下面的发布流程；“优化 / 修复 / 继续 / 开始”都不算发布授权。如认为需要发布，先询问用户。
+
 **兼容依据：** `seed.json` 的 `contractVersion` + `features`；插件常量 `MIN_SUPPORTED_CONTRACT`/`MAX_SUPPORTED_CONTRACT` 声明范围（当前 1..2）。`seedVersion`/`pluginVersion` 是发布选择号，不用于硬编码一对一配对。
 
-**修改插件后发布：**
+**发布流程（仅在用户明确要求发布时执行）：**
 
-1. 更新 `package.json.version`、`index.js` 的 `PLUGIN_VERSION`、`README.md` 顶部版本（如页面有版本引用）。
+0. 先确认用户已明确要求发布；未发布期间版本号保持上一个已发布版本，不要提前 bump 或追加版本记录。
+1. 更新 `package.json.version`、`index.js` 的 `PLUGIN_VERSION`、`README.md`（如有版本引用）；Seed 同步把「未发布变更」整理为版本记录并升版本。
 2. `node --check index.js`、`node --check client.js`。
 3. 用 Python 运行 `scripts/package_plugin_release.py --check-tag dsh-v<version>`，检查 zip/manifest/SHA256。
-4. 提交 `main`，创建 annotated tag `dsh-v<version>` 并推送。
+4. 提交 `main`，创建 annotated tag `dsh-v<version>` 并推送（Seed 同理 `seed-v<version>`）。
 5. 等 `.github/workflows/release.yml`：build → GitHub Release → `update_release_index.py` 合并 `release-index.json` 并 push main。
 6. 用 GitHub API/Release 页面确认资产与 index；不要移动已发布 tag；需要修复时升新补丁版本。
 7. 验证：真实 DSH reload、Seed/插件列表、安装 seed、日志、备份。详细历史验证见仓库 Release 记录。
 
-**修改 Seed 核心后：** 同步更新 Seed 的 `seed.json`、`README.md`/`DEVELOPMENT.md` 对应内容与版本记录；若契约变化还要改插件支持范围和 `minPluginVersion`。本插件的 Seed 维护入口是 [Seed DEVELOPMENT](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md) 与 [Seed MAINTAINING](https://github.com/inner-purity/AgentHub-Seed/blob/main/MAINTAINING.md)。
+**修改 Seed 核心后：** 日常改动更新 Seed 的 `specs`/`README`/`DEVELOPMENT` 等受影响的章节，并把摘要记入 `DEVELOPMENT.md`「未发布变更」；**不要自行升版本或发布**。用户明确要求发布时，再同步 `seed.json` 版本、版本记录；若契约变化还要改插件支持范围和 `minPluginVersion`。本插件的 Seed 维护入口是 [Seed DEVELOPMENT](https://github.com/inner-purity/AgentHub-Seed/blob/main/DEVELOPMENT.md) 与 [Seed MAINTAINING](https://github.com/inner-purity/AgentHub-Seed/blob/main/MAINTAINING.md)。
 
 ## 7. 维护注意点
 
