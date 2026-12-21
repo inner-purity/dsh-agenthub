@@ -293,6 +293,19 @@ window.__ModuleLoader__.load({
 .ah-turnk-select { height: 30px; padding: 0 8px; border: 1px solid var(--ah-line); border-radius: 8px; background: var(--ah-bg); color: inherit; font: inherit; font-size: 12.5px; outline: none; }
 .ah-turnk-error { color: #b42318; font-size: 12px; }
 .ah-turnk-hint { color: var(--ah-muted); font-size: 11.5px; }
+.ah-sum-list { max-height: 460px; overflow: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+.ah-sum-item { border: 1px solid var(--ah-line); border-radius: 9px; padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; background: var(--ah-bg); }
+.ah-sum-item[data-checked='false'] { opacity: .62; }
+.ah-sum-item-head { display: flex; gap: 6px; align-items: center; }
+.ah-sum-item-head input[type='checkbox'] { flex: none; }
+.ah-sum-input, .ah-sum-text { width: 100%; min-width: 0; border: 1px solid var(--ah-line); border-radius: 7px; background: var(--ah-surface); color: inherit; font: inherit; padding: 6px 8px; outline: none; }
+.ah-sum-input { font-size: 12.5px; }
+.ah-sum-text { font-size: 12px; line-height: 1.55; resize: vertical; min-height: 96px; white-space: pre-wrap; }
+.ah-sum-small { height: 28px; font-size: 12px; padding: 0 6px; border: 1px solid var(--ah-line); border-radius: 7px; background: var(--ah-bg); color: inherit; font: inherit; }
+.ah-sum-row2 { display: flex; gap: 6px; flex-wrap: wrap; }
+.ah-sum-row2 > label { flex: 1 1 130px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--ah-muted); }
+.ah-sum-summary { font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--ah-brand) 5%, var(--ah-bg)); border: 1px solid color-mix(in srgb, var(--ah-brand) 18%, var(--ah-line)); }
+.ah-sum-notice { font-size: 12px; color: #2f7a5a; }
 `;
 
     // Per-turn interaction embedded in the conversation flow (turnTail slot).
@@ -405,6 +418,189 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // Session-level summary card in the conversation flow (turnTail slot).
+    // Only the latest turn's instance stays visible/polling; preview entries
+    // are editable and committed as one batch.
+    function SessionSummaryTail(props) {
+      const sessionId = String(props?.sessionId || '');
+      const turnNo = Number(props?.turn?.turn);
+      const [data, setData] = useState(null);
+      const [busy, setBusy] = useState('');
+      const [err, setErr] = useState('');
+      const [notice, setNotice] = useState('');
+      const [entries, setEntries] = useState(null);
+      const tokenRef = React.useRef('');
+
+      const acceptState = (res) => {
+        setData(res);
+        const draft = res?.draft || null;
+        if (!draft) {
+          tokenRef.current = '';
+          setEntries(null);
+        } else if (tokenRef.current !== (draft.token || '')) {
+          tokenRef.current = draft.token || '';
+          setEntries((Array.isArray(draft.entries) ? draft.entries : []).map((x) => ({ ...x, checked: true })));
+        }
+      };
+
+      useEffect(() => {
+        let alive = true;
+        let timer = null;
+        if (!sessionId || !Number.isFinite(turnNo)) return undefined;
+        tokenRef.current = '';
+        setData(null);
+        setEntries(null);
+        setErr('');
+        setNotice('');
+        const tick = async () => {
+          try {
+            const res = await call('session-summary-state', { sessionId, turn: turnNo }, 20000);
+            if (!alive) return;
+            acceptState(res);
+            if (res?.isLatest) timer = setTimeout(tick, 7000);
+          } catch { /* optional UI: stay hidden when state cannot be read */ }
+        };
+        tick();
+        return () => { alive = false; if (timer) clearTimeout(timer); };
+      }, [sessionId, turnNo]);
+
+      async function start(mode) {
+        if (busy) return;
+        setBusy('start');
+        setErr('');
+        setNotice('');
+        try {
+          const res = await call('session-summary-start', { sessionId, turn: turnNo, mode }, 420000);
+          acceptState(res);
+          if (!res?.draft) setNotice('没有新的对话需要总结。');
+        } catch (e2) {
+          setErr(String(e2?.message ?? e2));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      async function confirm() {
+        if (!data?.draft || busy) return;
+        const chosen = (entries || []).filter((x) => x.checked).map((x) => ({
+          key: x.key, title: x.title, kind: x.kind, body: x.body, triggers: x.triggers,
+          topics: x.topics, confidence: x.confidence, visibility: x.visibility, turns: x.turns,
+        }));
+        if (chosen.length === 0) { setErr('请至少勾选一个经验点。'); return; }
+        if (chosen.some((x) => !String(x.title || '').trim() || !String(x.body || '').trim())) {
+          setErr('勾选的经验点必须有标题和正文。');
+          return;
+        }
+        setBusy('confirm');
+        setErr('');
+        setNotice('');
+        try {
+          const res = await call('session-summary-confirm', {
+            sessionId, turn: turnNo, token: data.draft.token, entries: chosen,
+          }, 180000);
+          acceptState(res);
+          setNotice(`已入库 ${res?.created?.length || 0} 条候选${res?.reconcileQueued ? '，已加入自动整理队列' : ''}${res?.skipped?.length ? `；跳过 ${res.skipped.length} 条` : ''}。`);
+        } catch (e2) {
+          setErr(String(e2?.message ?? e2));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      async function discard() {
+        if (busy) return;
+        setBusy('discard');
+        setErr('');
+        setNotice('');
+        try {
+          const res = await call('session-summary-discard', { sessionId, turn: turnNo, token: data?.draft?.token || '' }, 20000);
+          acceptState(res);
+        } catch (e2) {
+          setErr(String(e2?.message ?? e2));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      function updateEntry(i, patch) {
+        setEntries((prev) => (prev || []).map((x, j) => (j === i ? { ...x, ...patch } : x)));
+      }
+
+      if (!data || !data.isLatest) return null;
+      const cursor = data.cursor || null;
+      const draft = data.draft || null;
+      const disabled = Boolean(busy);
+      const selectedCount = (entries || []).filter((x) => x.checked).length;
+      let body = null;
+
+      if (!data.project) {
+        body = e('div', { className: 'ah-turnk-sub' }, '当前会话目录还没有接入 AgentHub 项目，无法保存会话经验。请先到 AgentHub 页面“接入当前工作区”。');
+      } else if (!data.supported) {
+        body = e('div', { className: 'ah-turnk-sub' }, data.hubMessage || '当前 Hub Seed 不支持会话级总结（需要升级 Seed 到带 knowledge.meta.* / knowledge.revision 的版本）。');
+      } else if (draft) {
+        const list = entries || [];
+        body = e(React.Fragment, null,
+          e('div', { className: 'ah-turnk-sub' }, `项目 ${data.project} · ${draft.mode === 'full' ? '全量重新总结' : '增量总结'} · 第 ${draft.range?.fromTurn ?? '?'}–${draft.range?.toTurn ?? '?'} 轮 · 模型 ${draft.model?.provider || '?'}/${draft.model?.model || '?'}`),
+          draft.summary ? e('div', { className: 'ah-sum-summary' }, draft.summary) : null,
+          list.length === 0
+            ? e('div', { className: 'ah-turnk-sub' }, '这次没有提炼出值得长期复用的经验点。')
+            : e('div', { className: 'ah-sum-list' },
+              ...list.map((x, i) => e('div', { className: 'ah-sum-item', key: x.key || ('p' + i), 'data-checked': x.checked ? 'true' : 'false' },
+                e('div', { className: 'ah-sum-item-head' },
+                  e('input', { type: 'checkbox', checked: Boolean(x.checked), disabled, 'aria-label': '选择此经验点', onChange: (ev) => updateEntry(i, { checked: ev.target.checked }) }),
+                  e('input', { className: 'ah-sum-input', value: x.title || '', disabled, placeholder: '经验标题', 'aria-label': '经验标题', onChange: (ev) => updateEntry(i, { title: ev.target.value }) }),
+                ),
+                e('div', { className: 'ah-sum-row2' },
+                  e('label', null, '类别', e('select', { className: 'ah-sum-small', value: x.kind || 'procedure', disabled, onChange: (ev) => updateEntry(i, { kind: ev.target.value }) },
+                    ...['procedure', 'pitfall', 'decision', 'requirement', 'suspected-risk'].map((k) => e('option', { key: k, value: k }, k)))),
+                  e('label', null, '置信', e('select', { className: 'ah-sum-small', value: x.confidence || 'medium', disabled, onChange: (ev) => updateEntry(i, { confidence: ev.target.value }) },
+                    ...['low', 'medium', 'high'].map((c) => e('option', { key: c, value: c }, c)))),
+                  e('label', null, '可见性', e('select', { className: 'ah-sum-small', value: x.visibility || 'shared', disabled, onChange: (ev) => updateEntry(i, { visibility: ev.target.value }) },
+                    e('option', { value: 'shared' }, 'shared · 邻居可见'), e('option', { value: 'private' }, 'private · 仅本项目'))),
+                ),
+                e('div', { className: 'ah-sum-row2' },
+                  e('label', null, '领域标签 topics（逗号分隔）', e('input', { className: 'ah-sum-input', value: Array.isArray(x.topics) ? x.topics.join(', ') : '', disabled, onChange: (ev) => updateEntry(i, { topics: ev.target.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })),
+                  e('label', null, '触发词 triggers', e('input', { className: 'ah-sum-input', value: Array.isArray(x.triggers) ? x.triggers.join(', ') : '', disabled, onChange: (ev) => updateEntry(i, { triggers: ev.target.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) })),
+                ),
+                e('textarea', { className: 'ah-sum-text', rows: 6, value: x.body || '', disabled, placeholder: '经验正文', 'aria-label': '经验正文', onChange: (ev) => updateEntry(i, { body: ev.target.value }) }),
+              ))),
+          e('div', { className: 'ah-turnk-actions' },
+            e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'primary', disabled: disabled || selectedCount === 0, onClick: confirm }, busy === 'confirm' ? '入库中…' : `全部入库（${selectedCount}）`),
+            e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'soft', disabled, onClick: () => start(draft.mode || 'auto') }, busy === 'start' ? '总结中…' : '重新生成'),
+            e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'quiet', disabled, onClick: discard }, '放弃'),
+          ),
+        );
+      } else {
+        const hasCursor = Boolean(cursor);
+        const pending = Boolean(data.pendingNew);
+        body = e(React.Fragment, null,
+          e('div', { className: 'ah-turnk-sub' },
+            hasCursor
+              ? `已总结至第 ${cursor.lastTurn || '?'} 轮${pending ? '，之后有新对话' : '，目前没有新增对话'}。`
+              : '点击按钮，让 Agent 总结本会话截至当前的全部轮次，分点提炼可长期复用的经验。结果先预览，确认后一次入库。'),
+          e('div', { className: 'ah-turnk-actions' },
+            e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'primary', disabled: disabled || !data.project || (hasCursor && !pending), onClick: () => start('auto') },
+              busy === 'start' ? '正在总结会话…' : (hasCursor ? (pending ? '总结新增对话' : '已是最新') : '总结本次会话')),
+            hasCursor ? e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'soft', disabled, onClick: () => start('full') }, '重新总结全部') : null,
+          ),
+        );
+      }
+
+      return e(React.Fragment, null,
+        e('style', null, TAIL_CSS),
+        e('section', { className: 'ah-turnk', 'aria-label': 'AgentHub 会话级经验总结' },
+          e('div', { className: 'ah-turnk-head' },
+            e('span', { className: 'ah-turnk-dot' }),
+            e('span', { className: 'ah-turnk-title' }, draft ? '预览：确认要入库的经验点' : 'AgentHub 会话经验'),
+            cursor ? e('span', { className: 'ah-turnk-hint' }, `上次总结：第 ${cursor.lastTurn || '?'} 轮`) : null,
+          ),
+          body,
+          notice ? e('div', { className: 'ah-sum-notice' }, notice) : null,
+          err ? e('div', { className: 'ah-turnk-error' }, err) : null,
+        ),
+      );
+    }
+
     function AgentHubPage(props) {
       const [cwd, setCwd] = useState('');
       const [newId, setNewId] = useState('');
@@ -451,6 +647,8 @@ window.__ModuleLoader__.load({
       const [titleQuery, setTitleQuery] = useState('');
       const [candidatePage, setCandidatePage] = useState(1);
       const [verifiedPage, setVerifiedPage] = useState(1);
+      const [reconcileStatus, setReconcileStatus] = useState(null);
+      const [sharingData, setSharingData] = useState(null);
 
       // Main-slot hooks provided by the DSH web shell.
       const wsSnap = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces((s) => s) : undefined;
@@ -559,6 +757,24 @@ window.__ModuleLoader__.load({
           });
         return () => { alive = false; };
       }, [selected, tick]);
+
+      // Settings-tab data: pending reconcile queues and Hub-level sharing graph.
+      useEffect(() => {
+        if (tab !== 'settings' || !state?.hub?.compatible) return undefined;
+        let alive = true;
+        call('reconcile-status', {}, 20000)
+          .then((d) => { if (alive) setReconcileStatus(d); })
+          .catch(() => { if (alive) setReconcileStatus(null); });
+        const feats = new Set(Array.isArray(state?.hub?.features) ? state.hub.features : []);
+        if (feats.has('knowledge.sharing')) {
+          call('sharing-get', {}, 20000)
+            .then((d) => { if (alive) setSharingData(d); })
+            .catch(() => { if (alive) setSharingData({ shares: [], byProject: {}, issues: [{ level: 'error', message: '读取共享关系失败，请查看 agenthub.log。' }] }); });
+        } else {
+          setSharingData({ shares: [], byProject: {}, issues: [{ level: 'warning', message: '当前 Seed 不支持跨项目共享关系（knowledge.sharing）；升级 Seed 后可用。' }] });
+        }
+        return () => { alive = false; };
+      }, [tab, tick, state?.hub?.compatible]);
 
       // Reset filters/pages and close an open editor whenever the project changes.
       useEffect(() => {
@@ -798,9 +1014,64 @@ window.__ModuleLoader__.load({
         setBusy('knowledge');
         try {
           await call('knowledge-action', { project: selected, action, id, ...extra });
-          const verb = { promote: '已提升为已验证', reject: '已拒绝', stale: '已标记为过期', merge: '已合并' }[action] || action;
+          const verb = { promote: '已提升为已验证', reject: '已拒绝', stale: '已标记为过期', merge: '已合并', review: '已标记为已复核' }[action] || action;
           setNotice(`${verb}: ${id}${action === 'merge' ? ' → ' + extra.target : ''}`);
           setRecallResult(null);
+          setTick((t) => t + 1);
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      async function doReconcileNow(project) {
+        if (!project || busy !== '') return;
+        setNotice('');
+        setError('');
+        setBusy(`reconcile:${project}`);
+        try {
+          const cut = assistModel.indexOf('|');
+          const provider = cut > 0 ? assistModel.slice(0, cut) : '';
+          const model = cut > 0 ? assistModel.slice(cut + 1) : '';
+          const res = await call('reconcile-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
+          if (res?.ok === false) throw new Error(res.error || '整理失败');
+          const firstErr = Array.isArray(res?.errors) && res.errors.length ? `；问题：${String(res.errors[0]).slice(0, 200)}` : '';
+          setNotice(`整理完成：候选 ${res?.processed ?? 0} 条，跨项目提案 ${res?.proposalsProcessed ?? 0} 条，剩余 ${res?.remaining ?? 0} 条${firstErr}`);
+          setTick((t) => t + 1);
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      async function doSetReconcileSchedule(ev) {
+        const hours = Number(ev.target.value);
+        if (busy !== '') return;
+        setNotice('');
+        setError('');
+        setBusy('reconcile-schedule');
+        try {
+          const res = await call('reconcile-set-schedule', { intervalHours: hours }, 30000);
+          setReconcileStatus(res);
+          setNotice(hours > 0 ? `已设置定时整理：每 ${hours} 小时一次（仅在 DSH 运行期间生效）` : '已关闭定时整理；会话总结后的自动整理仍然有效。');
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      }
+
+      async function toggleSharing(a, b, linked) {
+        if (busy !== '') return;
+        setNotice('');
+        setError('');
+        setBusy('sharing');
+        try {
+          const res = await call('sharing-toggle', { a, b, linked }, 20000);
+          setSharingData(res);
+          setNotice(linked ? `已建立共享：${a} ↔ ${b}` : `已解除共享：${a} ↔ ${b}`);
           setTick((t) => t + 1);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -849,7 +1120,7 @@ window.__ModuleLoader__.load({
       function openCreateEditor() {
         setError('');
         setNotice('');
-        setEditor({ mode: 'create', id: '', status: 'candidate', title: '', kind: '流程', confidence: 'medium', triggersText: '', body: '' });
+        setEditor({ mode: 'create', id: '', status: 'candidate', title: '', kind: '流程', confidence: 'medium', triggersText: '', topicsText: '', visibility: 'shared', body: '' });
         setAssistInput('');
         setAssistHistory([]);
         setAssistBusy(false);
@@ -867,6 +1138,8 @@ window.__ModuleLoader__.load({
           kind: kindLabel(entry.kind || 'procedure'),
           confidence: confidenceValue(entry.confidence || 'medium'),
           triggersText: Array.isArray(entry.triggers) ? entry.triggers.join(', ') : '',
+          topicsText: Array.isArray(entry.topics) ? entry.topics.join(', ') : '',
+          visibility: entry.visibility === 'private' ? 'private' : 'shared',
           body: entry.body || '',
         });
         setAssistInput('');
@@ -903,6 +1176,8 @@ window.__ModuleLoader__.load({
             kind: kindRaw(editor.kind),
             confidence: confidenceValue(editor.confidence),
             triggers: String(editor.triggersText || '').replace(/，/g, ',').split(',').map((t) => t.trim()).filter(Boolean),
+            topics: String(editor.topicsText || '').replace(/，/g, ',').split(',').map((t) => t.trim()).filter(Boolean),
+            visibility: editor.visibility === 'private' ? 'private' : 'shared',
             body,
           };
           if (editor.mode === 'create') {
@@ -1226,6 +1501,9 @@ window.__ModuleLoader__.load({
                         e('span', { className: 'ah-chip' }, confidenceLabel(c.confidence || 'medium')),
                         e('span', { className: 'ah-chip' }, kindLabel(c.kind || '')),
                         e('span', { className: 'ah-code' }, c.id),
+                        c.origin ? e('span', { className: 'ah-chip', key: 'origin' }, c.origin) : null,
+                        c.needs_review ? e('span', { className: 'ah-chip', 'data-tone': 'warn', key: 'needs-review' }, '待复核') : null,
+                        ...(Array.isArray(c.topics) ? c.topics.slice(0, 5) : []).map((t) => e('span', { className: 'ah-chip', key: 'topic-' + t }, 'topic:' + t)),
                         ...(Array.isArray(c.triggers) ? c.triggers.slice(0, 8) : []).map((t) => e('span', { className: 'ah-tag', key: 'tag-' + t }, '#' + t)),
                       ),
                     ),
@@ -1261,7 +1539,8 @@ window.__ModuleLoader__.load({
                       e('summary', { className: 'ah-verified-summary' },
                         e('div', { className: 'ah-verified-head' },
                           e('span', { className: 'ah-verified-title' }, v.title),
-                          e('span', { className: 'ah-muted' }, `${v.id}${v.confidence ? ' · ' + confidenceLabel(v.confidence) : ''}${v.kind ? ' · ' + kindLabel(v.kind) : ''}`),
+                          e('span', { className: 'ah-muted' }, `${v.id}${v.origin ? ' · ' + v.origin : ''}${v.visibility === 'private' ? ' · private' : ''}${v.confidence ? ' · ' + confidenceLabel(v.confidence) : ''}${v.kind ? ' · ' + kindLabel(v.kind) : ''}${v.needs_review ? ' · 待复核' : ''}`),
+                          (Array.isArray(v.topics) && v.topics.length > 0) ? e('div', { className: 'ah-tag-row', style: { marginTop: 2 } }, ...v.topics.slice(0, 6).map((t) => e('span', { className: 'ah-chip', key: 'topic-' + t }, 'topic:' + t))) : null,
                           (Array.isArray(v.triggers) && v.triggers.length > 0) ? e('div', { className: 'ah-tag-row', style: { marginTop: 2 } }, ...v.triggers.slice(0, 8).map((t) => e('span', { className: 'ah-tag', key: 'tag-' + t }, '#' + t))) : null,
                         ),
                         String(v.body || '').trim()
@@ -1276,6 +1555,7 @@ window.__ModuleLoader__.load({
                     ),
                   ),
                   e('div', { className: 'ah-verified-actions' },
+                    v.needs_review ? e('button', { className: 'ah-btn ah-btn-sm', 'data-tone': 'primary', disabled: busy !== '', onClick: () => doKnowledgeAction('review', v.id) }, '标记已复核') : null,
                     editEnabled ? e('button', { className: 'ah-btn ah-btn-sm', disabled: busy !== '', onClick: () => openEntryEditor(v) }, '编辑 / AI 优化') : null,
                     e('button', { className: 'ah-btn ah-btn-sm', disabled: busy !== '', onClick: () => doKnowledgeAction('stale', v.id) }, '标记过期'),
                   ),
@@ -1305,7 +1585,7 @@ window.__ModuleLoader__.load({
               }),
               e('button', { className: 'ah-btn', 'data-tone': 'primary', onClick: doRecall, disabled: busy !== '' || !query.trim() || !(recallProject || selected) }, busy === 'recall' ? '召回中…' : '召回'),
             ),
-            e('p', { className: 'ah-note' }, '在当前项目中按标题、触发词和正文匹配。已验证的经验可直接遵循；待审候选只是线索。'),
+            e('p', { className: 'ah-note' }, '在当前项目中按标题、触发词、领域标签和正文匹配，并附带 Hub 共享邻居的经验（标注来源）。本项目优先；已验证的经验可直接遵循，待审候选只是线索。'),
           ),
           recallResult
             ? e('section', { className: 'ah-panel quiet' },
@@ -1324,8 +1604,12 @@ window.__ModuleLoader__.load({
                         e('span', { className: 'ah-chip' }, confidenceLabel(entry.confidence)),
                         e('span', { className: 'ah-chip' }, kindLabel(entry.kind)),
                         e('span', { className: 'ah-code' }, entry.id),
+                        e('span', { className: 'ah-chip', 'data-tone': entry.shared ? 'warn' : '' }, entry.shared ? `共享自 ${entry.origin || '?'}` : '本项目'),
+                        ...(Array.isArray(entry.topics) ? entry.topics.slice(0, 5) : []).map((t) => e('span', { className: 'ah-chip', key: 'topic-' + t }, 'topic:' + t)),
+                        ...(entry.needs_review ? [e('span', { className: 'ah-chip', 'data-tone': 'warn', key: 'needs-review' }, '待复核')] : []),
                       ),
                     ),
+                    entry.shared ? e('div', { className: 'ah-muted', style: { fontSize: 12, marginBottom: 6 } }, '共享邻居的经验仅作参考与印证；冲突时以本项目条目为准。') : null,
                     e('div', { className: 'ah-result-body' }, entry.body),
                   )),
                 ),
@@ -1463,6 +1747,17 @@ window.__ModuleLoader__.load({
                 e('label', { className: 'ah-field ah-span-2' },
                   e('span', { className: 'ah-label' }, '标签（逗号分隔）'),
                   e('input', { className: 'ah-input', value: editor.triggersText, onChange: (ev) => updateEditor({ triggersText: ev.target.value }), placeholder: '例如：部署, 回滚, 注意事项' }),
+                ),
+                e('label', { className: 'ah-field' },
+                  e('span', { className: 'ah-label' }, '领域标签 topics（逗号分隔）'),
+                  e('input', { className: 'ah-input', value: editor.topicsText || '', onChange: (ev) => updateEditor({ topicsText: ev.target.value }), placeholder: '例如：pump, vacuum, wpf-uia' }),
+                ),
+                e('label', { className: 'ah-field' },
+                  e('span', { className: 'ah-label' }, '可见性'),
+                  e('select', { className: 'ah-select', value: editor.visibility || 'shared', onChange: (ev) => updateEditor({ visibility: ev.target.value }) },
+                    e('option', { value: 'shared' }, 'shared · 共享邻居可读'),
+                    e('option', { value: 'private' }, 'private · 仅本项目'),
+                  ),
                 ),
                 e('datalist', { id: 'ah-kind-options' },
                   ...KIND_OPTIONS.map(([, label]) => e('option', { value: label, key: label })),
@@ -1657,6 +1952,74 @@ window.__ModuleLoader__.load({
               : null,
             pluginReleasesData && pluginReleaseRows.length === 0 ? e('p', { className: 'ah-note' }, '该仓库还没有已发布的插件 Release。') : null,
           ),
+          e('section', { className: 'ah-panel' },
+            e('div', { className: 'ah-panel-head' },
+              e('h2', { className: 'ah-h2' }, '知识自动整理'),
+              reconcileStatus ? e('span', { className: 'ah-muted' }, `待整理 ${reconcileStatus.total ?? 0} 条`) : null,
+              e('span', { className: 'ah-spacer' }),
+              e('select', {
+                className: 'ah-select', style: { maxWidth: 240 }, value: String(reconcileStatus?.intervalHours ?? 0),
+                disabled: busy !== '' || !hub?.compatible,
+                'aria-label': '定时整理频率',
+                onChange: doSetReconcileSchedule,
+              },
+                e('option', { value: '0' }, '定时整理：关闭'),
+                e('option', { value: '6' }, '每 6 小时'),
+                e('option', { value: '12' }, '每 12 小时'),
+                e('option', { value: '24' }, '每天'),
+                e('option', { value: '168' }, '每周'),
+              ),
+            ),
+            e('p', { className: 'ah-note' }, '会话总结确认后会自动异步对账整理：Agent 判断新增 / 重复 / 补充 / 修正 / 冲突 / 失效，自动应用变更并保留历史。verified 条目被 AI 修改后会标“待复核”，可在知识页确认。定时整理只在 DSH 运行期间生效；关闭期间的积压会在下次启动时补跑。'),
+            !reconcileStatus
+              ? renderSpinner('正在读取整理队列…')
+              : e('div', null,
+                ...allProjects.map((p) => {
+                  const q = (reconcileStatus.queues && reconcileStatus.queues[p.id]) || { queued: 0, proposals: 0, total: 0 };
+                  const running = Array.isArray(reconcileStatus.running) && reconcileStatus.running.includes(p.id);
+                  return e('div', { className: 'ah-form-row', key: p.id, style: { marginTop: 8, flexWrap: 'wrap', alignItems: 'center' } },
+                    e('span', { className: 'ah-code', style: { minWidth: 110 } }, p.id),
+                    e('span', { className: 'ah-muted' }, `候选 ${q.queued ?? 0} · 提案 ${q.proposals ?? 0}`),
+                    e('span', { className: 'ah-spacer' }),
+                    running
+                      ? e('span', { className: 'ah-chip', 'data-tone': 'warn' }, '整理中…')
+                      : e('button', { type: 'button', className: 'ah-btn ah-btn-sm', disabled: busy !== '' || (q.total ?? 0) === 0, onClick: () => doReconcileNow(p.id) }, busy === `reconcile:${p.id}` ? '整理中…' : '立即整理'),
+                  );
+                }),
+                e('p', { className: 'ah-note' }, '“立即整理”会调用当前可用的模型路由：优先使用上次的模型；若提示没有路由，请先在任意对话中发送一条消息。'),
+              ),
+          ),
+          e('section', { className: 'ah-panel' },
+            e('div', { className: 'ah-panel-head' },
+              e('h2', { className: 'ah-h2' }, '跨项目知识共享'),
+              sharingData ? e('span', { className: 'ah-muted' }, `${(sharingData.shares || []).length} 条共享关系`) : null,
+              e('span', { className: 'ah-spacer' }),
+              e('button', { type: 'button', className: 'ah-btn ah-btn-sm', disabled: busy !== '', onClick: () => setTick((t) => t + 1) }, '刷新'),
+            ),
+            e('p', { className: 'ah-note' }, '由 Hub 统一管理：关系对称、只按直接邻居生效、不可传递（A 与 B、B 与 C 共享，不代表 A 与 C 共享）。知识仍归原项目所有、不做复制；已连接项目默认互读 shared 条目，private 永不出项目。跨项目修改只能投递修订提案，由属主项目应用。召回时本项目条目永远优先于共享条目。'),
+            !sharingData
+              ? renderSpinner('正在读取共享关系…')
+              : e('div', null,
+                allProjects.length < 2
+                  ? e('p', { className: 'ah-note' }, 'Hub 中至少有 2 个项目才能建立共享关系。')
+                  : e('div', null,
+                    e('p', { className: 'ah-note' }, '勾选即建立或解除共享（对称生效）：'),
+                    ...allProjects.map((p) => e('div', { className: 'ah-form-row', key: p.id, style: { marginTop: 8, flexWrap: 'wrap', alignItems: 'center' } },
+                      e('span', { className: 'ah-code', style: { minWidth: 110 } }, p.id),
+                      ...allProjects.filter((o) => o.id !== p.id).map((o) => {
+                        const linked = Array.isArray(sharingData.byProject?.[p.id]) && sharingData.byProject[p.id].includes(o.id);
+                        return e('label', { className: 'ah-check', key: o.id, style: { marginRight: 10 } },
+                          e('input', { type: 'checkbox', checked: linked, disabled: busy !== '', onChange: (ev) => toggleSharing(p.id, o.id, ev.target.checked) }),
+                          e('span', null, o.id),
+                        );
+                      }),
+                    )),
+                  ),
+                Array.isArray(sharingData.issues) && sharingData.issues.length > 0
+                  ? e('div', { className: 'ah-msg', 'data-tone': 'error' }, sharingData.issues.map((i) => i.message).join('；'))
+                  : null,
+              ),
+          ),
         );
       }
 
@@ -1808,8 +2171,8 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, AgentHubPage));
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
-          { name: 'conversation.chat.turnTail', id: 'agenthub-turn-kb', order: 40, inject: (sessionId) => ({ sessionId }) },
-          KnowledgeTurnTail,
+          { name: 'conversation.chat.turnTail', id: 'agenthub-session-summary', order: 45, inject: (sessionId) => ({ sessionId }) },
+          SessionSummaryTail,
         ));
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
           { name: 'sidebar.panellist', id: PANEL_ID, order: 48, label: () => 'AgentHub' },

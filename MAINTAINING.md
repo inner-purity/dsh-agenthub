@@ -66,7 +66,8 @@ flowchart LR
 |---|---|---|
 | `agenthub.json` | 当前 Hub 绑定与 release 元数据 | 原子写 + `.bak` |
 | `agenthub-workspaces.json` | 工作区路径 → 项目手动别名 | 原子写 + `.bak` |
-| `agenthub-sessions.json` | 每会话知识沉淀策略/结果 | 原子写 + `.bak` |
+| `agenthub-sessions.json` | 每会话旧沉淀策略 / 会话总结游标与摘要 | 原子写 + `.bak` |
+| `agenthub-settings.json` | 定时整理周期 `reconcileIntervalHours`（0/6/12/24/168）与上次计划时间 | 原子写 + `.bak` |
 | `agenthub-release-cache.json` | 静态版本索引缓存 | 原子写（无备份） |
 | `agenthub.log` / `.1` | 插件运行日志 / 上一份轮转日志 | 追加、2 MB 轮转、UTF-8 BOM |
 
@@ -93,13 +94,23 @@ flowchart LR
 | `autoRecallTimeoutMs` | `6000` | pctx 超时 |
 | `autoRecallMinScore` | `4` | 自动注入最低分 |
 | `autoRecallQueryTerms` | `12` | 查询词上限（英文 token + 中文 bigram） |
-| `autoCapture` | `true` | 每轮末尾询问/排队沉淀 |
+| `autoCapture` | `true` | 兼容开关；v0.6 起逐轮询问已退役，只有旧会话里显式 `policy: auto` 仍排队 |
 | `autoCaptureTimeoutMs` | `8000` | 兼容保留 |
-| `curator` | `true` | 自动运行 LLM curator |
+| `curator` | `true` | 旧版逐轮队列的 LLM curator（新流程以会话总结 + 自动整理为主） |
 | `curatorDelayMs` | `8000` | 结束后延迟 |
 | `curatorBatch` | `3` | 每次队列文件数上限 |
 | `curatorTimeoutMs` | `45000` | LLM 调用超时 |
 | `curatorMaxEntries` | `2` | 一次最多生成候选 |
+| `sessionSummary` | `true` | 显示会话末尾的总结卡片 |
+| `sessionSummaryMaxChars` | `52000` | 提炼前字符预算；超出先分块压缩 |
+| `sessionSummaryTimeoutMs` | `120000` | 单次模型调用超时 |
+| `sessionSummaryMaxPoints` | `6` | 单次最多经验点 |
+| `reconcile` | `true` | 会话总结确认后异步整理 |
+| `reconcileDelayMs` | `6000` | 触发后延迟 |
+| `reconcileBatch` | `2` | 每轮处理的候选数 |
+| `reconcileProposalBatch` | `2` | 每轮处理的跨项目提案数 |
+| `reconcileTimeoutMs` | `60000` | 整理模型调用超时 |
+| `reconcileMaxOps` | `12` | 单个候选最多应用的 ops 数 |
 | `client` | `true` | Web 路由、页面、`/agenthub` |
 | `officialSeedRepo` | `inner-purity/AgentHub-Seed` | Seed 官方仓库 |
 | `officialPluginRepo` | `inner-purity/dsh-agenthub` | 插件官方仓库 |
@@ -109,24 +120,41 @@ flowchart LR
 
 ### 工具
 
-`agenthub_context`、`agenthub_recall`、`agenthub_remember`、`agenthub_bootstrap`、`agenthub_curate`。
+`agenthub_context`、`agenthub_recall`（默认包含直接邻居的 shared 条目，返回 `origin/shared/topics`）、`agenthub_remember`（可选 `topics`、`visibility`）、`agenthub_bootstrap`、`agenthub_curate`。
 
 ### Web Client 路由
 
 `POST /api/dsh-agenthub/{...}`：
 
 - 状态/项目：`state`、`validate`、`card`、`recall`、`review`、`workspace-bind`、`model-options`；
-- 知识：`knowledge-action`、`knowledge-create`、`knowledge-edit`、`knowledge-assist`；
+- 知识：`knowledge-action`（新增 `review`）、`knowledge-create`、`knowledge-edit`、`knowledge-assist`；
+- 会话总结：`session-summary-state`、`session-summary-start`、`session-summary-confirm`、`session-summary-discard`；
+- 自动整理：`reconcile-status`、`reconcile-now`、`reconcile-set-schedule`；
+- 跨项目共享：`sharing-get`、`sharing-toggle`；
 - Hub/Seed：`hub-state`、`hub-bind`、`seed-releases`、`seed-install-release`、`plugin-releases`、`bootstrap`；`hub-init` 仅为兼容保留；
-- 会话：`turn-kb-state`、`turn-kb-action`。
+- 旧版逐轮沉淀：`turn-kb-state`、`turn-kb-action`。
 
 路由统一返回 `{ok:true,result}` 或 `{ok:false,message}`；失败写 `agenthub.log` 后返回 400。
 
 ### hooks
 
-- `agent/pre-step`：只召回 verified 经验，高于阈值才注入；注入消息带 `source.kind='agenthub-recall'`。
-- `agent/turn-stopping`：按会话策略处理 top-level 轮次；`ask` 只在内存暂存待确认内容，确认前不写队列；`auto` 写 `curation-queue` 并调度 curator；`off` 丢弃。
-- curator 只生成 `candidate`；不覆盖已有知识。
+- `agent/pre-step`：只召回 verified 经验，高于阈值才注入；仅当 `hubInfo.features` 含 `knowledge.recall.shared` 时才加 `--include-shared`（本项目优先，直接邻居只读）；注入消息带 `source.kind='agenthub-recall'`，并标明来源与优先级规则。
+- `agent/turn-stopping`：v0.6 起默认 `off`；新的沉淀入口是会话级总结。只有旧会话显式保留 `policy: auto` 才会继续写 `curation-queue` 并调度旧 curator。
+- 旧 curator 只生成 `candidate`；不覆盖已有知识。
+
+### 会话级总结与整理链路（v0.6，改这里前先读）
+
+- 会话读取使用 DSH 的 `sessionQuery.readSession(sessionId)`：快照含 `session` header（`cwd`/origin）与 `events`。`buildSessionTranscript` 按 `turn/start`、`user/message`（只取 `source.kind === 'user'`）、`assistant/message` 组装；**每轮只保留最后一条 assistant 文本**，中间工具往返不入总结上下文；每条消息截断（user 2600 / assistant 5200 字）。
+- 路由来自 `curatorRoute(agent)` → 事件里的 `request/context` 或 `request/header` → `lastModelRoute` 回退。模型调用统一走 `callModelText`。
+- 超长时 `compressTranscriptForSummary` 先分块压缩（每块约 14k 字，单轮最多 16 块，2 轮），再 `SESSION_SUMMARY_SYSTEM` 提炼 JSON。输出经过 `normalizeSummaryPoint` 校验。
+- 预览草稿只存在 host 内存 `sessionSummaryDrafts`，按 token 校验；确认前不写文件。确认时用 `pctx remember --allow-duplicate` 写入 candidate（`--topics/--visibility/--origin/--source`），更新会话游标并 `enqueueReconcileItems` + `scheduleReconcile`。
+- 会话游标在 `agenthub-sessions.json` 的 `sessions[<id>].summary = {lastSeq,lastTurn,entryIds,summaryText,updatedAt,mode}`。`pendingNew` = 当前会话最后 seq > `lastSeq`。不要直接把 outcoms 的 `lastTurn` 当总结游标。
+- 自动整理：队列 `projects/<id>/cache/reconcile-queue.json`，跨项目提案 `cache/reconcile-proposals.json`，日志 `knowledge/stats/reconcile.jsonl`。`runReconcileForProject` 先处理提案（不改写不属主条目），再逐候选 `recall --include-shared` 取相关项、`RECONCILE_SYSTEM` 产出 ops，由 `applyReconcileOps` 校验并应用：
+  - `update` 只能落在 `origin == 当前项目` 的条目；`supersede/stale/link/conflict` 同样只允许写本项目的条目。
+  - 跨项目条目只能 `propose`（目标项目必须是 sharing 中当前项目的直接邻居），由属主项目处理。**不要放开这条**，否则会绕过共享读权限与桥接泄漏约束。
+  - `pctx edit --by ai` 对 verified 条目自动 `needs_review: true` 并归档旧版到 `knowledge/history/<id>/`；`pctx review` 清除。
+  - ops 有数量上限；模型失败/非 JSON 时不从队列移除，避免丢候选；成功后移出队列。调度链仅在本次有进展时才继续，避免失败风暴。
+- 定时整理：`agenthub-settings.json.reconcileIntervalHours` 取 0/6/12/24/168；30 分钟 tick 检查是否到期；启动后补跑队列。`hostReconcileSetSchedule` 写设置，并可通过 `hostReconcileNow` 手动触发。
 
 ### Client 设置页
 
@@ -134,6 +162,9 @@ flowchart LR
 - 切换到已有 Seed：输入路径与“校验并绑定”同区；明确不复制/移动/删除文件。
 - 安装新 Seed：仓库输入有官方默认提示和“使用官方地址”按钮；输入留空按官方仓库读取；安装目录留空默认 `~/AgentHub-Seeds/v<version>`；迁移 projects 默认勾选并展示复制后果；按钮为“安装并切换”。
 - DSH 插件版本：共享相同官方默认/恢复逻辑；只给 zip/Release 链接，不自动替换插件。
+- 知识自动整理：每个项目的候选/提案数量、立即整理按钮、定时周期下拉（关闭 / 6 / 12 / 24 / 168 小时）。`立即整理` 的模型路由优先级见上文；没有路由时会显示错误提示。
+- 跨项目知识共享：对 Hub 中所有项目显示勾选矩阵；勾选调用 `sharing-toggle`（`pctx sharing --link/--unlink`）。关系对称；未在 `sharing.yaml` 中的项目不可见。`sharing-get` 的 `issues` 会显示未知项目等校验问题。
+- 知识页：候选/已验证条目显示 `origin`、`topics`、`needs_review`；待复核的 verified 条目有“标记已复核”按钮（走 `knowledge-action action=review`）。召回结果带“本项目/共享自 X”标签和优先级说明。编辑器可编辑 `topics` 与 `visibility`。
 - 版本列表：Host 和 Client 都按语义版本降序排序（正式版高于预发布）；列表 `.ah-release-list` 最大高度 420px、内部纵向滚动。**实测仅给 raw 分支 URL 加 `ts` 不能避开 GitHub CDN 缓存**：每次读取先通过 `git ls-remote` 取 `main` 当前 commit，再读取 commit-addressed 的 `raw.githubusercontent.com/.../<sha>/release-index.json`；git 不可用/失败时用 GitHub Contents API（最新），最后才回退 branch raw/jsDelivr。响应带 `indexUpdatedAt` 供 UI 显示索引新鲜度。
 
 ## 6. Seed / 插件兼容和发布流程
@@ -163,6 +194,9 @@ flowchart LR
 - **错误提示**：用户可理解的原因 + 下一步；不要只抛 `pctx failed`/`python`。
 - **测试**：改 Host 后用隔离 `DSH_HOME` 和临时目标做 harness；改 UI 后至少 `node --check` 并在 DSH reload 后走一次 Settings。
 - **自升级边界**：插件只列出版本和下载链接，不自行替换；不自动原地迁移 Seed。
+- **会话总结**：`session-summary-start` 必须用新鲜快照（绕过缓存）并独占 busy 锁；确认时必须校验 draft token 与 sessionId；不要绕过预览直接写库。提醒：删除/修改 `agenthub-sessions.json` 里的 summary 会让卡片重新变成“未总结”，是预期（游标丢了）。
+- **自动整理与所有权**：跨项目条目只能 `propose`，不可直接 edit/supersede/stale/conflict；`update` 必须先校验 `origin === 当前项目`。所有 AI 修订必须走 `pctx edit --by ai` 以保留历史并设置 `needs_review`；不要直接写 markdown 覆盖。整理失败要保留队列，不要丢候选。
+- **共享关系**：`sharing.yaml` 是 Hub 根目录用户数据，对称、不可传递；读取关系只信任 pctx（不要缓存跨重启）。Seed 打包必须排除 `sharing.yaml`。跨项目召回（含自动注入）只有在 `knowledge.recall.shared` 特性存在时才启用。
 - **日志**：不要写 prompt/知识正文/完整 token；轮转旧文件 `agenthub.log.1` 可能保留旧格式但只保留一代。
 
 ## 8. 常见问题
