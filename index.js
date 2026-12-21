@@ -1448,7 +1448,7 @@ function makeTools(config, ctx) {
     },
     {
       name: 'agenthub_remember',
-      description: 'Write one compact, reusable lesson to AgentHub knowledge (candidate by default -> knowledge/inbox; use status=verified only when the user confirmed it or it was verified by a test). Prefer merging related points into ONE theme-level entry instead of writing many narrow entries. Keep the title short (<=40 chars, topic-level, no project prefix/date); 2-5 short trigger words; 1-3 high-level topics; put class names, commands, parameters and proof details in the body, not in the title/tags. Do NOT store secrets or environment noise.',
+      description: 'RETIRED in the DSH tool surface (not registered). It was the Agent-callable write path that created a second, parallel knowledge line beside the session-summary card. Kept only for internal compatibility/tests. Knowledge is captured by the user confirming the AgentHub 会话总结预览; do not re-expose this tool.',
       parameters: {
         type: 'object',
         properties: {
@@ -1547,7 +1547,7 @@ function makeTools(config, ctx) {
     },
     {
       name: 'agenthub_curate',
-      description: 'Run the LLM knowledge curator now on queued turns of the current project. It reads cache/curation-queue, calls the model, and writes 0-2 candidate entries via pctx remember. Use to drain the queue immediately (normally runs automatically after a turn).',
+      description: 'RETIRED in the DSH tool surface (not registered). Legacy per-turn curator: reading cache/curation-queue and writing candidates. Replaced by the single user-driven session-summary card + reconciliation; kept only for internal compatibility/tests.',
       parameters: {
         type: 'object',
         properties: {
@@ -1575,10 +1575,17 @@ function makeTools(config, ctx) {
   ];
 }
 
+// Knowledge capture is now ONE user-driven line: the AgentHub session-summary
+// card (preview → 全部入库) followed by the reconciliation agent. The old
+// agent-callable write paths are intentionally NOT registered: they caused the
+// assistant to record its own version of lessons in parallel with the card.
+const RETIRED_TOOL_NAMES = new Set(['agenthub_remember', 'agenthub_curate']);
+
 function installTools(ctx, config) {
   let disposers = [];
   ctx.effect(() => {
     for (const def of makeTools(config, ctx)) {
+      if (RETIRED_TOOL_NAMES.has(def.name)) continue;
       try {
         disposers.push(ctx.tools.register(def));
       } catch {
@@ -1612,8 +1619,9 @@ function installProjectPrompt(ctx, config) {
         `- Project card: ${pack}/card.md`,
         m.entrySkill ? `- Entry skill: ${m.entrySkill}. Documentation and knowledge live under ${pack}/.` : null,
         `- Before acting, recall relevant lessons: tool \`agenthub_recall\` (or \`pctx recall ${hit.project} "<keywords>"\`). verified entries may be followed; candidate entries are leads only.`,
-        '- Tools: agenthub_context, agenthub_recall, agenthub_remember, agenthub_bootstrap, agenthub_curate.',
-        '- Knowledge style: prefer ONE compact theme-level lesson over many narrow entries; merge related conclusions/boundaries into one body. Title <=40 chars (no project prefix/date/parentheses); triggers 2-5 short search terms; topics 1-3 high-level tags; keep class names, commands and details in the body.',
+        '- Tools: agenthub_context, agenthub_recall, agenthub_bootstrap.',
+        '- Knowledge capture is USER-DRIVEN: the user confirms AgentHub 的“总结本次会话”卡片（预览 → 全部入库；确认后直接成为已验证经验）。Do NOT write knowledge yourself in normal conversation and do NOT call agenthub_remember / agenthub_curate (retired, not registered) — that created a second, parallel knowledge line. If you believe a lesson should be saved, tell the user to use the summary card.',
+        '- Knowledge style (for when you edit knowledge): prefer ONE compact theme-level lesson over many narrow entries; merge related conclusions/boundaries into one body. Title <=40 chars (no project prefix/date/parentheses); triggers 2-5 short search terms; topics 1-3 high-level tags; keep class names, commands and details in the body.',
         `- Follow ${pack}/project.yaml safety, and verify facts against code and evidence.`,
         `- Before modifying the Seed/Hub, read ${config.hubPath}/DEVELOPMENT.md; after changing Seed rules, pctx, templates or the plugin, update the affected design/maintenance sections and the "未发布变更" log. Do NOT bump version numbers, create tags, push, or publish a release unless the user explicitly asks to release.`,
       ].filter(Boolean);
@@ -2616,8 +2624,18 @@ async function hostSessionSummaryConfirm(ctx, config, body) {
     if (p.triggers.length) call.push('--triggers', p.triggers.join(','));
     if (p.topics.length) call.push('--topics', p.topics.join(','));
     const r = await jsonCall(config, call, 30000);
-    if (r.data?.ok) created.push(r.data.id);
-    else skipped.push({ title: p.title.slice(0, 100), reason: String(r.stderr || r.stdout || 'remember failed').trim().slice(0, 400) });
+    if (r.data?.ok) {
+      // The user confirmed these points in the preview, so "全部入库" is the
+      // final acceptance: promote straight to verified (verified_by=user)
+      // instead of putting them back into the candidate inbox for a second
+      // "通过沉淀" click on the AgentHub page.
+      const id = r.data.id;
+      const pr = await jsonCall(config, ['promote', draft.project, id, '--by', 'user'], 20000);
+      if (pr.data?.ok) created.push(id);
+      else skipped.push({ title: p.title.slice(0, 100), reason: `promote failed: ${String(pr.stderr || pr.stdout || '').trim().slice(0, 350)}` });
+    } else {
+      skipped.push({ title: p.title.slice(0, 100), reason: String(r.stderr || r.stdout || 'remember failed').trim().slice(0, 400) });
+    }
   }
   if (created.length === 0) {
     throw new Error(`经验入库失败：${skipped.map((x) => x.reason).filter(Boolean).join('；').slice(0, 800) || 'remember failed'}`);
@@ -4250,7 +4268,9 @@ export function apply(ctx, rawConfig) {
   if (config.tools) installTools(ctx, config);
   if (config.promptInjection) installProjectPrompt(ctx, config);
   if (config.autoRecall) installAutoRecall(ctx, config);
-  if (config.autoCapture) installAutoCapture(ctx, config);
+  // Legacy per-turn capture + curator are retired: the user-confirmed session-summary
+  // card is the ONLY automatic write path. Do not call installAutoCapture here again;
+  // otherwise a session with an old `policy: auto` would write a second, parallel line.
   if (config.reconcile) installReconcileScheduler(ctx, config);
   if (config.client) {
     installClientRoutes(ctx, config);

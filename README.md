@@ -30,7 +30,7 @@ AgentHub 把你的项目资料、经验和证据放进一个本地 Hub，让不�
 `dsh-agenthub` 让 DeepSeek Harness 里的 Agent 能够：
 
 - 自动获得当前工作区对应项目的简要上下文；
-- 通过工具召回、写入和整理项目经验；
+- 通过工具召回项目经验；写入统一走会话总结卡片或 AgentHub 页面（不再给 Agent 自主写入知识的工具，避免两条沉淀线并行）；
 - 用会话末尾的 **“总结本次会话”** 把截至当前的全部对话分点沉淀：先预览，再一键入库；
 - 由整理 Agent **自动对账**：判断重复 / 补充 / 修正 / 冲突等关系并更新经验，保留历史，verified 被修正时标“待复核”；
 - 在 Hub 管理的项目共享关系下**跨项目召回**：只读直接邻居、本项目优先、关系不可传递；
@@ -57,9 +57,9 @@ flowchart LR
 
 1. DSH 把当前工作区交给插件；插件用 `pctx resolve` 判断它属于哪个项目。
 2. 插件注入简短项目上下文；符合条件时只自动召回 **verified** 经验。
-3. Agent 可调用 `agenthub_recall`、`agenthub_remember` 等工具；写入的经验默认进入 `candidate` 待审。
-4. 在会话末尾点击 **“总结本次会话”**：插件读取 DSH 会话记录（按会话游标只总结新增轮次），用当前模型提炼到当前为止的经验点，并给出可编辑预览；你确认后一次写入候选。
-5. 确认后的候选进入自动整理队列。整理 Agent 判断它与已有知识的关系（重复 / 补充 / 修正 / 泛化 / 冲突 / 失效 / 相关），自动应用变更并写整理日志。verified 条目被 AI 修正时保留历史并标“待复核”。也可以配置定时整理。
+3. Agent 可调用 `agenthub_recall` 读取经验（`agenthub_context` / `agenthub_bootstrap` 也在）。**Agent 没有自主写入知识的工具**（原 `agenthub_remember` / `agenthub_curate` 已退役）；知识统一走会话总结卡片或 AgentHub 页面，只有一条沉淀线。
+4. 在会话末尾点击 **“总结本次会话”**：插件读取 DSH 会话记录（按会话游标只总结新增轮次），用当前模型提炼到当前为止的经验点，并给出可编辑预览；你确认“全部入库”后，这些点**直接记为已验证经验**（`verified_by=user`），无需再到 AgentHub 页点“通过沉淀”。
+5. 确认后的已验证条目进入自动整理队列。整理 Agent 判断它与已有知识的关系（重复 / 补充 / 修正 / 泛化 / 冲突 / 失效 / 相关），自动应用变更并写整理日志。verified 条目被 AI 修正时保留历史并标“待复核”。也可以配置定时整理。
 6. 你在 AgentHub 页面完成复核、编辑、AI 优化和生命周期操作。召回时只读取 Hub 共享关系中的直接邻居，且**本项目条目永远优先**。
 
 ### 插件与 Seed 的关系
@@ -114,7 +114,7 @@ flowchart TB
 - **设置**：当前 Hub 与运行环境、Seed 版本管理、插件版本列表；以及 **知识自动整理**（待整理数量、立即整理、定时整理频率）和 **跨项目知识共享**（勾选项目之间的共享关系）。
 - 会话末尾（最新一轮下方）有 **AgentHub 会话经验** 卡片：显示“已总结至第 N 轮 / 有新内容”，点击总结后先出现预览（可勾选、可编辑、可改可见性），再一键全部入库。旧的逐轮询问卡片已退役。
 - 版本列表按**新版本到旧版本**排序；版本较多时在列表区域内滚动；每次读取通过 `git ls-remote` 解析 `main` 当前 commit，再读取该 commit 的 `release-index.json`（避免 branch CDN 旧缓存；git 不可用时用 GitHub Contents API，再回退分支 raw），并显示索引更新时间。
-- Agent 工具：`agenthub_context`、`agenthub_recall`、`agenthub_remember`、`agenthub_bootstrap`、`agenthub_curate`。
+- Agent 工具：`agenthub_context`、`agenthub_recall`、`agenthub_bootstrap`。`agenthub_remember` / `agenthub_curate` 已退役且不再注册（防止 Agent 在会话总结卡片之外自行写一份 knowledge）；知识写入只走会话总结卡片（你确认后即为 verified）与 AgentHub 页面的人工编辑。
 - 斜杠命令：`/agenthub help | list | context | validate [project] | recall <keywords> | bootstrap <id> [name] | curate | organize [project]`。
 
 > 开启 AI curator / AI 优化 / 会话总结 / 自动整理时，相关对话文本或知识片段会发送给你在 DSH 中配置的模型服务；知识文件和项目代码仍保留在本地。
@@ -126,15 +126,16 @@ flowchart TB
 - 每个会话的最新一轮下方显示 **AgentHub 会话经验** 卡片；按钮为“总结本次会话” / “总结新增对话” / “重新总结全部”。
 - 首次总结覆盖会话开始到当前的全部轮次；之后按会话游标只总结新增轮次（并带上上次摘要作背景）；“重新总结全部”忽略游标重新覆盖整段会话。
 - **少而精**：默认目标是 **1 条主题级经验**；默认上限 `sessionSummaryMaxPoints = 3`。同一主题下的相关结论、步骤、边界和反例必须合并进同一条正文，不按子问题、轮次、文件/类名或参数拆条；只有互不相关的多主题才拆分。
-- **标题与标签收敛**：标题目标不超过 40 个字符，去掉项目前缀、日期、括号来源说明和子要点罗列；`triggers` 2-5 个短搜索词；`topics` 1-3 个高层领域标签；`triggers` 不重复项目名或 `topics`。插件会对模型输出做最后归一化（去前缀/日期/来源括号、截短、去重近义词、限个数）；`agenthub_remember` 与自动整理也遵守同一规则。
+- **标题与标签收敛**：标题目标不超过 40 个字符，去掉项目前缀、日期、括号来源说明和子要点罗列；`triggers` 2-5 个短搜索词；`topics` 1-3 个高层领域标签；`triggers` 不重复项目名或 `topics`。插件会对模型输出做最后归一化（去前缀/日期/来源括号、截短、去重近义词、限个数）；自动整理与页面 AI 编辑也遵守同一规则。
 - 会话较长时先分块压缩再提炼。经验点是“一个可独立召回、可独立判断真伪的结论 / 流程 / 根因 / 边界”，不是每轮一条；每条自带证据锚点 `session:<id>#t<起>-t<止>`。
-- 结果先进入**预览**：可勾选、编辑标题/正文/类别/置信度/topics/triggers/可见性。点击“全部入库”后作为 candidate 一次写入；确认之前不会写入 Hub。
+- 结果先进入**预览**：可勾选、编辑标题/正文/类别/置信度/topics/triggers/可见性。点击“全部入库”后直接写入为**已验证经验**（`verified_by=user`，相当于你已审阅通过）；不需要再到 AgentHub 页点“通过沉淀”。确认之前不会写入 Hub。
+- **只有一条沉淀线**：Agent 不会在普通回合自行写知识（`agenthub_remember` / `agenthub_curate` 不再注册）；会话总结确认后，后台的自动整理只做对账（合并 / 修订 / 关联 / 提案），不会另写一份总结。
 - 默认只提取长期可复用的知识；简单问答会得到“没有可提炼的经验点”。
 
 **自动整理（默认在会话总结确认后异步触发）**
 
 - 队列在 `projects/<id>/cache/reconcile-queue.json`；整理日志写入 `knowledge/stats/reconcile.jsonl`。
-- 整理 Agent 读取候选与相关既有知识（含共享邻居的 `shared` 条目），输出结构化 ops：`update` / `supersede` / `stale` / `link` / `conflict` / `propose`。一条候选可以触发多条旧条目更新。
+- 整理 Agent 读取待整理条目（刚确认的已验证经验、候选等）与相关既有知识（含共享邻居的 `shared` 条目），输出结构化 ops：`update` / `supersede` / `stale` / `link` / `conflict` / `propose`。一个条目可以触发多条旧条目更新。
 - 对 verified 条目的 `update` 会先把旧版归档到 `knowledge/history/<id>/`，递增 `revision` 并标 `needs_review: true`；在“知识”页点“标记已复核”清除。
 - 冲突不会被自动裁决：保留双方、写入 `conflict_with` 并标待复核。
 - **其他项目拥有的条目不能被直接修改**：只能 `propose`；提案进入属主项目的 `cache/reconcile-proposals.json`，由属主项目的整理流程应用（同样保留历史、标待复核）。

@@ -499,7 +499,7 @@ window.__ModuleLoader__.load({
             sessionId, turn: turnNo, token: data.draft.token, entries: chosen,
           }, 180000);
           acceptState(res);
-          setNotice(`已入库 ${res?.created?.length || 0} 条候选${res?.reconcileQueued ? '，已加入自动整理队列' : ''}${res?.skipped?.length ? `；跳过 ${res.skipped.length} 条` : ''}。`);
+          setNotice(`已入库 ${res?.created?.length || 0} 条已验证经验（无需再审）${res?.reconcileQueued ? '，并已加入自动整理队列' : ''}${res?.skipped?.length ? `；跳过 ${res.skipped.length} 条` : ''}。`);
         } catch (e2) {
           setErr(String(e2?.message ?? e2));
         } finally {
@@ -542,6 +542,7 @@ window.__ModuleLoader__.load({
         body = e(React.Fragment, null,
           e('div', { className: 'ah-turnk-sub' }, `项目 ${data.project} · ${draft.mode === 'full' ? '全量重新总结' : '增量总结'} · 第 ${draft.range?.fromTurn ?? '?'}–${draft.range?.toTurn ?? '?'} 轮 · 模型 ${draft.model?.provider || '?'}/${draft.model?.model || '?'}`),
           draft.summary ? e('div', { className: 'ah-sum-summary' }, draft.summary) : null,
+          e('div', { className: 'ah-turnk-sub' }, '勾选并点击“全部入库”即完成采纳：会直接记为已验证（相当于你确认通过），不需要再到 AgentHub 页点“通过沉淀”。后面的后台整理只做对账/关联，不会另写一份知识。'),
           list.length === 0
             ? e('div', { className: 'ah-turnk-sub' }, '这次没有提炼出值得长期复用的经验点。')
             : e('div', { className: 'ah-sum-list' },
@@ -577,7 +578,7 @@ window.__ModuleLoader__.load({
           e('div', { className: 'ah-turnk-sub' },
             hasCursor
               ? `已总结至第 ${cursor.lastTurn || '?'} 轮${pending ? '，之后有新对话' : '，目前没有新增对话'}。`
-              : '点击按钮，让 Agent 总结本会话截至当前的全部轮次，分点提炼可长期复用的经验。结果先预览，确认后一次入库。'),
+              : '点击按钮，让 Agent 总结本会话截至当前的全部轮次，分点提炼可长期复用的经验。结果先预览，确认后一次入库为已验证经验。'),
           e('div', { className: 'ah-turnk-actions' },
             e('button', { type: 'button', className: 'ah-turnk-btn', 'data-tone': 'primary', disabled: disabled || !data.project || (hasCursor && !pending), onClick: () => start('auto') },
               busy === 'start' ? '正在总结会话…' : (hasCursor ? (pending ? '总结新增对话' : '已是最新') : '总结本次会话')),

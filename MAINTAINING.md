@@ -120,7 +120,9 @@ flowchart LR
 
 ### 工具
 
-`agenthub_context`、`agenthub_recall`（默认包含直接邻居的 shared 条目，返回 `origin/shared/topics`）、`agenthub_remember`（可选 `topics`、`visibility`）、`agenthub_bootstrap`、`agenthub_curate`。
+注册的工具：`agenthub_context`、`agenthub_recall`（默认包含直接邻居的 shared 条目，返回 `origin/shared/topics`）、`agenthub_bootstrap`。
+
+**已退役、不再注册**：`agenthub_remember`、`agenthub_curate`（定义仍留在 `makeTools` 里仅供兼容/测试；`installTools` 通过 `RETIRED_TOOL_NAMES` 过滤）。原因：DSH 助手曾在普通回合自行调用 remember，与用户点击会话总结卡片形成两条并行、重复的沉淀线；现在**唯一自动写入入口是用户确认的会话总结**（确认即 verified），再加 AgentHub 页面人工编辑。不要在 project prompt 或工具列表里重新加入它们。
 
 ### Web Client 路由
 
@@ -139,16 +141,16 @@ flowchart LR
 ### hooks
 
 - `agent/pre-step`：只召回 verified 经验，高于阈值才注入；仅当 `hubInfo.features` 含 `knowledge.recall.shared` 时才加 `--include-shared`（本项目优先，直接邻居只读）；注入消息带 `source.kind='agenthub-recall'`，并标明来源与优先级规则。
-- `agent/turn-stopping`：v0.6 起默认 `off`；新的沉淀入口是会话级总结。只有旧会话显式保留 `policy: auto` 才会继续写 `curation-queue` 并调度旧 curator。
-- 旧 curator 只生成 `candidate`；不覆盖已有知识。
+- `agent/turn-stopping`：旧版逐轮自动沉淀/curator 已**整体退役**，`apply()` 不再调用 `installAutoCapture`（即使某会话尾车还保留 `policy: auto` 也不会自动写）；唯一自动沉淀入口是用户确认的会话级总结。旧的 `turn-kb-*` 路由与 `curation-queue` 仅留作历史兼容，没有 UI 入口，不应恢复自动调度。
+- `agenthub_remember` / `agenthub_curate` 工具已从注册表移除（见上节）；旧 curator 只生成 `candidate` 的逻辑不属于正常流程。
 
 ### 会话级总结与整理链路（v0.6，改这里前先读）
 
 - 会话读取使用 DSH 的 `sessionQuery.readSession(sessionId)`：快照含 `session` header（`cwd`/origin）与 `events`。`buildSessionTranscript` 按 `turn/start`、`user/message`（只取 `source.kind === 'user'`）、`assistant/message` 组装；**每轮只保留最后一条 assistant 文本**，中间工具往返不入总结上下文；每条消息截断（user 2600 / assistant 5200 字）。
 - 路由来自 `curatorRoute(agent)` → 事件里的 `request/context` 或 `request/header` → `lastModelRoute` 回退。模型调用统一走 `callModelText`。
 - 超长时 `compressTranscriptForSummary` 先分块压缩（每块约 14k 字，单轮最多 16 块，2 轮），再 `SESSION_SUMMARY_SYSTEM` 提炼 JSON。输出经过 `normalizeSummaryPoint` 校验。
-- **粒度与风格约束（0.6.1）**：`SESSION_SUMMARY_SYSTEM` 要求先把同一主题合并为 1 条（默认上限 `sessionSummaryMaxPoints = 3`），标题 ≤40 字符；`triggers` 2-5 个短词、`topics` 1-3 个高层标签且互不重复。`normalizeSummaryPoint` 用 `compactAiTitle`（去项目前缀、去日期/来源括号、冒号前主句优先、48 字符硬上限）与 `normalizeAiTags`（topics 小写去重≤3；triggers 去除项目名、与 topics 重复、大小写/空格-连字符变体近重复、≤5）兜底。`agenthub_remember` 写库前用同一组 helper；`cleanReconcileFields` 对整理器 update/propose 的 title/triggers/topics 也套用，防止自动整理把旧条目标题/标签又改长。调 prompt 时不要放宽这些上限，否则用户会看到条目膨胀。
-- 预览草稿只存在 host 内存 `sessionSummaryDrafts`，按 token 校验；确认前不写文件。确认时用 `pctx remember --allow-duplicate` 写入 candidate（`--topics/--visibility/--origin/--source`），更新会话游标并 `enqueueReconcileItems` + `scheduleReconcile`。
+- **粒度与风格约束（0.6.1）**：`SESSION_SUMMARY_SYSTEM` 要求先把同一主题合并为 1 条（默认上限 `sessionSummaryMaxPoints = 3`），标题 ≤40 字符；`triggers` 2-5 个短词、`topics` 1-3 个高层标签且互不重复。`normalizeSummaryPoint` 用 `compactAiTitle`（去项目前缀、去日期/来源括号、冒号前主句优先、48 字符硬上限）与 `normalizeAiTags`（topics 小写去重≤3；triggers 去除项目名、与 topics 重复、大小写/空格-连字符变体近重复、≤5）兜底。已退役的 `agenthub_remember` 内部实现仍使用同一组 helper（仅测试用）；`cleanReconcileFields` 对整理器 update/propose 的 title/triggers/topics 也套用，防止自动整理把旧条目标题/标签又改长。调 prompt 时不要放宽这些上限，否则用户会看到条目膨胀。
+- 预览草稿只存在 host 内存 `sessionSummaryDrafts`，按 token 校验；确认前不写文件。确认“全部入库”时逐条 `pctx remember --status candidate --allow-duplicate`（`--topics/--visibility/--origin/--source`）后**立即 `pctx promote --by user`** → `verified`（`verified_by=user`）。用户已在前端确认过，因此不再把条目丢回 candidate inbox 让用户在 AgentHub 页点击“通过沉淀”。只有全部成功写入/提升后才推进游标并 `enqueueReconcileItems` + `scheduleReconcile`；后台整理只做对账（update/supersede/link 等），不产生第二份总结。
 - 会话游标在 `agenthub-sessions.json` 的 `sessions[<id>].summary = {lastSeq,lastTurn,entryIds,summaryText,updatedAt,mode}`。`pendingNew` = 当前会话最后 seq > `lastSeq`。不要直接把 outcoms 的 `lastTurn` 当总结游标。
 - 自动整理：队列 `projects/<id>/cache/reconcile-queue.json`，跨项目提案 `cache/reconcile-proposals.json`，日志 `knowledge/stats/reconcile.jsonl`。`runReconcileForProject` 先处理提案（不改写不属主条目），再逐候选 `recall --include-shared` 取相关项、`RECONCILE_SYSTEM` 产出 ops，由 `applyReconcileOps` 校验并应用：
   - `update` 只能落在 `origin == 当前项目` 的条目；`supersede/stale/link/conflict` 同样只允许写本项目的条目。
