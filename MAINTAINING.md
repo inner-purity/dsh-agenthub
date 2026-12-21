@@ -104,7 +104,7 @@ flowchart LR
 | `sessionSummary` | `true` | 显示会话末尾的总结卡片 |
 | `sessionSummaryMaxChars` | `52000` | 提炼前字符预算；超出先分块压缩 |
 | `sessionSummaryTimeoutMs` | `120000` | 单次模型调用超时 |
-| `sessionSummaryMaxPoints` | `6` | 单次最多经验点 |
+| `sessionSummaryMaxPoints` | `3` | 单次最多经验点；prompt 优先把同一主题合并为 1 条，只有互不相关的主题才拆分 |
 | `reconcile` | `true` | 会话总结确认后异步整理 |
 | `reconcileDelayMs` | `6000` | 触发后延迟 |
 | `reconcileBatch` | `2` | 每轮处理的候选数 |
@@ -147,6 +147,7 @@ flowchart LR
 - 会话读取使用 DSH 的 `sessionQuery.readSession(sessionId)`：快照含 `session` header（`cwd`/origin）与 `events`。`buildSessionTranscript` 按 `turn/start`、`user/message`（只取 `source.kind === 'user'`）、`assistant/message` 组装；**每轮只保留最后一条 assistant 文本**，中间工具往返不入总结上下文；每条消息截断（user 2600 / assistant 5200 字）。
 - 路由来自 `curatorRoute(agent)` → 事件里的 `request/context` 或 `request/header` → `lastModelRoute` 回退。模型调用统一走 `callModelText`。
 - 超长时 `compressTranscriptForSummary` 先分块压缩（每块约 14k 字，单轮最多 16 块，2 轮），再 `SESSION_SUMMARY_SYSTEM` 提炼 JSON。输出经过 `normalizeSummaryPoint` 校验。
+- **粒度与风格约束（0.6.1）**：`SESSION_SUMMARY_SYSTEM` 要求先把同一主题合并为 1 条（默认上限 `sessionSummaryMaxPoints = 3`），标题 ≤40 字符；`triggers` 2-5 个短词、`topics` 1-3 个高层标签且互不重复。`normalizeSummaryPoint` 用 `compactAiTitle`（去项目前缀、去日期/来源括号、冒号前主句优先、48 字符硬上限）与 `normalizeAiTags`（topics 小写去重≤3；triggers 去除项目名、与 topics 重复、大小写/空格-连字符变体近重复、≤5）兜底。`agenthub_remember` 写库前用同一组 helper；`cleanReconcileFields` 对整理器 update/propose 的 title/triggers/topics 也套用，防止自动整理把旧条目标题/标签又改长。调 prompt 时不要放宽这些上限，否则用户会看到条目膨胀。
 - 预览草稿只存在 host 内存 `sessionSummaryDrafts`，按 token 校验；确认前不写文件。确认时用 `pctx remember --allow-duplicate` 写入 candidate（`--topics/--visibility/--origin/--source`），更新会话游标并 `enqueueReconcileItems` + `scheduleReconcile`。
 - 会话游标在 `agenthub-sessions.json` 的 `sessions[<id>].summary = {lastSeq,lastTurn,entryIds,summaryText,updatedAt,mode}`。`pendingNew` = 当前会话最后 seq > `lastSeq`。不要直接把 outcoms 的 `lastTurn` 当总结游标。
 - 自动整理：队列 `projects/<id>/cache/reconcile-queue.json`，跨项目提案 `cache/reconcile-proposals.json`，日志 `knowledge/stats/reconcile.jsonl`。`runReconcileForProject` 先处理提案（不改写不属主条目），再逐候选 `recall --include-shared` 取相关项、`RECONCILE_SYSTEM` 产出 ops，由 `applyReconcileOps` 校验并应用：
