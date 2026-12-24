@@ -1306,19 +1306,48 @@ async function showProject(config, project) {
   return null;
 }
 
+function parseKnowledgeFileMeta(text) {
+  const m = String(text || '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const fm = m ? m[1] : '';
+  const get = (key) => {
+    const hit = fm.match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
+    return hit ? hit[1].trim().replace(/^['"]|['"]$/g, '') : '';
+  };
+  return { status: get('status').toLowerCase(), kind: get('kind').toLowerCase(), needs_review: get('needs_review').toLowerCase() === 'true' };
+}
+
 async function knowledgeCounts(pdir) {
-  async function count(sub) {
-    try {
-      const names = await fs.readdir(path.join(pdir, 'knowledge', sub));
-      return names.filter((n) => {
-        const low = n.toLowerCase();
-        return low.endsWith('.md') && low !== 'readme.md';
-      }).length;
-    } catch {
-      return 0;
+  // Count what the status actually says. The entries/ folder also contains
+  // stale and superseded files, so counting every .md file as "verified"
+  // produced totals that disagreed with the review list (e.g. 22 vs 19).
+  async function stats(sub) {
+    const out = { total: 0, verified: 0, candidate: 0, stale: 0, superseded: 0, indexes: 0, needsReview: 0 };
+    let names = [];
+    try { names = await fs.readdir(path.join(pdir, 'knowledge', sub)); } catch { return out; }
+    for (const name of names) {
+      const low = name.toLowerCase();
+      if (!low.endsWith('.md') || low === 'readme.md') continue;
+      out.total += 1;
+      let text = '';
+      try { text = await fs.readFile(path.join(pdir, 'knowledge', sub, name), 'utf8'); } catch { continue; }
+      const meta = parseKnowledgeFileMeta(text);
+      if (meta.status === 'verified') {
+        out.verified += 1;
+        if (meta.kind === 'index') out.indexes += 1;
+        if (meta.needs_review) out.needsReview += 1;
+      } else if (meta.status === 'candidate') out.candidate += 1;
+      else if (meta.status === 'stale') out.stale += 1;
+      else if (meta.status === 'superseded') out.superseded += 1;
     }
+    return out;
   }
-  return { verified: await count('entries'), candidate: await count('inbox') };
+  const entries = await stats('entries');
+  const inbox = await stats('inbox');
+  return {
+    verified: entries.verified, candidate: inbox.candidate,
+    stale: entries.stale, superseded: entries.superseded, indexes: entries.indexes,
+    needsReview: entries.needsReview, totalEntries: entries.total, totalInbox: inbox.total,
+  };
 }
 
 function getCwd(exec, ctx) {
@@ -3271,11 +3300,12 @@ function inspectKnowledgeEntryCounts(config, project) {
     for (const name of readdirSync(dir)) {
       if (!/^K-.+\.md$/.test(name)) continue;
       let head = '';
-      try { head = readFileSync(path.join(dir, name), 'utf8').slice(0, 3000); } catch { continue; }
-      if (!/^status:\s*verified\s*$/m.test(head)) continue;
+      try { head = readFileSync(path.join(dir, name), 'utf8').slice(0, 4000); } catch { continue; }
+      const meta = parseKnowledgeFileMeta(head);
+      if (meta.status !== 'verified') continue;
       out.verified += 1;
-      if (/^kind:\s*index\s*$/m.test(head)) out.indexes += 1;
-      if (/^needs_review:\s*true\s*$/m.test(head)) out.needsReview += 1;
+      if (meta.kind === 'index') out.indexes += 1;
+      if (meta.needs_review) out.needsReview += 1;
     }
   } catch { /* project without entries */ }
   return out;
@@ -4557,7 +4587,7 @@ function installCommands(ctx, config) {
                 `card: ${path.join(config.hubPath, 'projects', hit.project, 'card.md')}`,
                 `entrySkill: ${manifest.entrySkill || '(none)'}`,
                 `knowledge: verified=${counts.verified}, candidate=${counts.candidate}`,
-                '完整工具：agenthub_context / agenthub_recall / agenthub_remember / agenthub_bootstrap / agenthub_curate',
+                '完整工具：agenthub_context / agenthub_recall / agenthub_bootstrap',
               ].join('\n'),
             };
           }

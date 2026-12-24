@@ -217,6 +217,7 @@ flowchart LR
 - **测试**：改 Host 后用隔离 `DSH_HOME` 和临时目标做 harness；改 UI 后至少 `node --check` 并在 DSH reload 后走一次 Settings。
 - **自升级边界**：插件只列出版本和下载链接，不自行替换；不自动原地迁移 Seed。
 - **会话总结**：`session-summary-start` 必须用新鲜快照（绕过缓存）并独占 busy 锁；确认时必须校验 draft token 与 sessionId；不要绕过预览直接写库。提醒：删除/修改 `agenthub-sessions.json` 里的 summary 会让卡片重新变成“未总结”，是预期（游标丢了）。
+- **知识计数必须按 status 统计（2026-12-24 修复）**：`entries/` 同时存放 verified / stale / superseded 文件，不能把 entries 目录 `.md` 文件数当“已验证”。`knowledgeCounts(pdir)` 解析每个文件 frontmatter 的 `status` / `kind` / `needs_review`，返回 `verified`（仅 status=verified）、`candidate`（仅 inbox status=candidate）、`stale`、`superseded`、`indexes`、`needsReview`；`inspectKnowledgeEntryCounts` 同口径。UI 顶部/项目卡用 `state.knowledge`，审阅列表用 `review`（hostRecall status=verified）；两者应一致（例如 E187 是 verified 19 / stale 1 / superseded 2，不是 22）。改动计数逻辑时请加 harness `knowledgeCounts === review list length` 断言。
 - **入库对账 / 知识整理与所有权**：跨项目条目只能 `propose`，不可直接 edit/supersede/stale/conflict；`update` 必须先校验 `origin === 当前项目`。所有 AI 修订必须走 `pctx edit --by ai` 以保留历史并设置 `needs_review`；不要直接写 markdown 覆盖。入库对账失败要保留队列，不要丢候选；知识整理失败不写 reviewedAt，可重试。`knowledge-review` 的 `create` 只允许 `kind=index`、sourceIds 必须是本批/本项目 verified 条目，`allowCreateIndex` 只能在知识整理时传。
 - **共享关系**：`sharing.yaml` 是 Hub 根目录用户数据，对称、不可传递；读取关系只信任 pctx（不要缓存跨重启）。Seed 打包必须排除 `sharing.yaml`。跨项目召回（含自动注入）只有在 `knowledge.recall.shared` 特性存在时才启用。
 - **日志**：不要写 prompt/知识正文/完整 token；轮转旧文件 `agenthub.log.1` 可能保留旧格式但只保留一代。
