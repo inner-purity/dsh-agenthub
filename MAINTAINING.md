@@ -165,7 +165,7 @@ flowchart LR
   - ops 有数量上限；模型失败/非 JSON 时不从队列移除，避免丢候选；成功后移出队列。调度链仅在本次有进展时才继续，避免失败风暴。
 - 入库对账（reconcile）没有独立定时器：它由会话确认/提案自动触发；`installReconcileScheduler` 不再安装（`knowledgeReview=true` 时由新 scheduler 的 boot 调用 `catchUpReconcile` 补跑遗留队列）。旧 `reconcile-status/now/set-schedule` 路由只作历史兼容。
 
-### 已入库知识整理（knowledge-review；当前未发布的修正）
+### 已入库知识整理（knowledge-review；插件 0.6.2 / Seed 0.7.2 发布）
 
 - **语义**：这是用户说的「知识自动整理」——作用于 `knowledge/entries` 中 `status=verified` 的已入库条目，做反思 / 知识库内校验 / 融合 / 沉淀主题总纲；**不是** inbox 候选的入库对账。定时整理、Settings「立即触发一次整理/立即整理」、`/agenthub organize` 全部走本节。
 - **读取与选批**：`readVerifiedEntriesForProject` 列出 entries 文件并逐条 `pctx get`，只保留 verified（candidate/stale/superseded 不动）。`selectKnowledgeReviewBatch` 按 `reviewedAt` 最久未整理优先，受 `knowledgeReviewMaxChars` / `knowledgeReviewMaxEntries` 限制；输入可能只是全库一批，prompt 会声明只准引用本批 id。状态文件 `cache/knowledge-review-state.json`：`{lastRunAt,lastReflection,lastStats,reviewedAt}`；日志 `knowledge/stats/organize.jsonl`。
