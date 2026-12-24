@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
     const REVIEW_PAGE_SIZE = 4;
     const KIND_OPTIONS = [
       ['procedure', '流程'], ['pitfall', '踩坑'], ['decision', '决策'],
-      ['requirement', '需求'], ['suspected-risk', '待确认风险'],
+      ['requirement', '需求'], ['suspected-risk', '待确认风险'], ['index', '主题总纲'],
     ];
     const CONFIDENCE_OPTIONS = [
       ['low', '低'], ['medium', '中'], ['high', '高'], ['absolute', '绝对可信'],
@@ -763,7 +763,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (tab !== 'settings' || !state?.hub?.compatible) return undefined;
         let alive = true;
-        call('reconcile-status', {}, 20000)
+        call('knowledge-review-status', {}, 20000)
           .then((d) => { if (alive) setReconcileStatus(d); })
           .catch(() => { if (alive) setReconcileStatus(null); });
         const feats = new Set(Array.isArray(state?.hub?.features) ? state.hub.features : []);
@@ -1035,10 +1035,15 @@ window.__ModuleLoader__.load({
           const cut = assistModel.indexOf('|');
           const provider = cut > 0 ? assistModel.slice(0, cut) : '';
           const model = cut > 0 ? assistModel.slice(cut + 1) : '';
-          const res = await call('reconcile-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
-          if (res?.ok === false) throw new Error(res.error || '整理失败');
+          const res = await call('knowledge-review-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
+          if (res?.ok === false) throw new Error(res.error || '知识整理失败');
+          if (res?.skipped) {
+            setNotice(`知识整理未执行：${res.reason || '没有已入库的 verified 知识'}。`);
+            setTick((t) => t + 1);
+            return;
+          }
           const firstErr = Array.isArray(res?.errors) && res.errors.length ? `；问题：${String(res.errors[0]).slice(0, 200)}` : '';
-          setNotice(`整理完成：候选 ${res?.processed ?? 0} 条，跨项目提案 ${res?.proposalsProcessed ?? 0} 条，剩余 ${res?.remaining ?? 0} 条${firstErr}`);
+          setNotice(`知识整理完成：扫描 ${res?.scanned ?? 0}/${res?.totalVerified ?? 0} 条已入库 verified，改动 ${res?.changed ?? 0} 条，生成主题总纲 ${res?.createdIndexIds?.length ?? 0} 篇，剩余未扫描 ${res?.remaining ?? 0} 条${firstErr}`);
           setTick((t) => t + 1);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -1051,13 +1056,13 @@ window.__ModuleLoader__.load({
         if (busy !== '') return;
         setNotice('');
         setError('');
-        if (!reconcileStatus) { setError('正在读取整理队列，请稍候再试。'); return; }
-        const queues = reconcileStatus.queues || {};
+        if (!reconcileStatus) { setError('正在读取知识整理状态，请稍候再试。'); return; }
+        const infos = reconcileStatus.projects || {};
         const targets = allProjects
           .map((p) => p.id)
-          .filter((id) => id && Number(queues[id]?.total ?? 0) > 0);
+          .filter((id) => id && Number(infos[id]?.verified ?? 0) > 0);
         if (targets.length === 0) {
-          setNotice('当前没有待整理条目（候选 0 · 提案 0）；无需调用模型。');
+          setNotice('当前没有已入库的 verified 知识可整理。');
           setTick((t) => t + 1);
           return;
         }
@@ -1066,20 +1071,25 @@ window.__ModuleLoader__.load({
           const cut = assistModel.indexOf('|');
           const provider = cut > 0 ? assistModel.slice(0, cut) : '';
           const model = cut > 0 ? assistModel.slice(cut + 1) : '';
-          let processed = 0;
-          let proposalsProcessed = 0;
+          let scanned = 0;
+          let totalVerified = 0;
+          let changed = 0;
+          let created = 0;
           let remaining = 0;
           const errors = [];
           for (const project of targets) {
-            const res = await call('reconcile-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
-            if (res?.ok === false) { errors.push(`${project}: ${res.error || '整理失败'}`); continue; }
-            processed += Number(res?.processed ?? 0);
-            proposalsProcessed += Number(res?.proposalsProcessed ?? 0);
+            const res = await call('knowledge-review-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
+            if (res?.ok === false) { errors.push(`${project}: ${res.error || '知识整理失败'}`); continue; }
+            if (res?.skipped) { errors.push(`${project}: ${res.reason || '未执行'}`); continue; }
+            scanned += Number(res?.scanned ?? 0);
+            totalVerified += Number(res?.totalVerified ?? 0);
+            changed += Number(res?.changed ?? 0);
+            created += Number(res?.createdIndexIds?.length ?? 0);
             remaining += Number(res?.remaining ?? 0);
             if (Array.isArray(res?.errors) && res.errors.length) errors.push(...res.errors.map((x) => `${project}: ${x}`));
           }
           const firstErr = errors.length ? `；问题：${String(errors[0]).slice(0, 200)}` : '';
-          setNotice(`整理完成（全部项目，本轮一次）：候选 ${processed} 条，跨项目提案 ${proposalsProcessed} 条，剩余 ${remaining} 条${firstErr}`);
+          setNotice(`知识整理完成（全部项目）：扫描 ${scanned}/${totalVerified} 条已入库 verified，改动 ${changed} 条，生成主题总纲 ${created} 篇，剩余未扫描 ${remaining} 条${firstErr}`);
           setTick((t) => t + 1);
         } catch (err) {
           setError(String(err?.message ?? err));
@@ -1095,9 +1105,9 @@ window.__ModuleLoader__.load({
         setError('');
         setBusy('reconcile-schedule');
         try {
-          const res = await call('reconcile-set-schedule', { intervalHours: hours }, 30000);
+          const res = await call('knowledge-review-set-schedule', { intervalHours: hours }, 30000);
           setReconcileStatus(res);
-          setNotice(hours > 0 ? `已设置定时整理：每 ${hours} 小时一次（仅在 DSH 运行期间生效）` : '已关闭定时整理；会话总结后的自动整理仍然有效。');
+          setNotice(hours > 0 ? `已设置知识整理定时：每 ${hours} 小时一次（仅在 DSH 运行期间生效；下次到期自动整理已入库的 verified 知识）` : '已关闭知识整理定时；会话确认后的入库对账与手动知识整理不受影响。');
         } catch (err) {
           setError(String(err?.message ?? err));
         } finally {
@@ -1342,11 +1352,11 @@ window.__ModuleLoader__.load({
         return map[raw] || map[raw.toLowerCase()] || 'medium';
       }
       function kindLabel(value) {
-        return { procedure: '流程', pitfall: '踩坑', decision: '决策', requirement: '需求', 'suspected-risk': '待确认风险' }[value] || value || '';
+        return { procedure: '流程', pitfall: '踩坑', decision: '决策', requirement: '需求', 'suspected-risk': '待确认风险', index: '主题总纲' }[value] || value || '';
       }
       function kindRaw(value) {
         const raw = String(value ?? '').trim();
-        const map = { '流程': 'procedure', '踩坑': 'pitfall', '决策': 'decision', '需求': 'requirement', '待确认风险': 'suspected-risk' };
+        const map = { '流程': 'procedure', '踩坑': 'pitfall', '决策': 'decision', '需求': 'requirement', '待确认风险': 'suspected-risk', '主题总纲': 'index' };
         return map[raw] || raw || 'procedure';
       }
       function bindingSourceLabel(value) {
@@ -1997,18 +2007,18 @@ window.__ModuleLoader__.load({
           e('section', { className: 'ah-panel' },
             e('div', { className: 'ah-panel-head' },
               e('h2', { className: 'ah-h2' }, '知识自动整理'),
-              reconcileStatus ? e('span', { className: 'ah-muted' }, `待整理 ${reconcileStatus.total ?? 0} 条`) : null,
+              reconcileStatus ? e('span', { className: 'ah-muted' }, `已入库 verified ${reconcileStatus.totals?.verified ?? 0} 条 · 主题总纲 ${reconcileStatus.totals?.indexes ?? 0} 篇${(reconcileStatus.totals?.needsReview ?? 0) > 0 ? ` · 待复核 ${reconcileStatus.totals.needsReview}` : ''}`) : null,
               e('span', { className: 'ah-spacer' }),
               e('button', {
                 type: 'button', className: 'ah-btn ah-btn-sm',
                 disabled: busy !== '' || !hub?.compatible || !reconcileStatus,
-                title: '立即处理所有项目的待整理队列与跨项目提案（只这一次，不改定时设置）',
+                title: '立即对已入库的 verified 知识做一次整理（反思 / 库内校验 / 融合 / 生成主题总纲；只这一次，不改定时设置）',
                 onClick: doReconcileAllNow,
               }, busy === 'reconcile:all' ? '整理中…' : '立即触发一次整理'),
               e('select', {
                 className: 'ah-select', style: { maxWidth: 240 }, value: String(reconcileStatus?.intervalHours ?? 0),
                 disabled: busy !== '' || !hub?.compatible,
-                'aria-label': '定时整理频率',
+                'aria-label': '知识整理定时频率',
                 onChange: doSetReconcileSchedule,
               },
                 e('option', { value: '0' }, '定时整理：关闭'),
@@ -2018,23 +2028,27 @@ window.__ModuleLoader__.load({
                 e('option', { value: '168' }, '每周'),
               ),
             ),
-            e('p', { className: 'ah-note' }, '会话总结确认后会自动异步对账整理：Agent 判断新增 / 重复 / 补充 / 修正 / 冲突 / 失效，自动应用变更并保留历史。verified 条目被 AI 修改后会标“待复核”，可在知识页确认。需要马上处理就点上方「立即触发一次整理」（一次性处理所有项目的待整理队列，不改定时设置），也可以用各项目行的「立即整理」。定时整理只在 DSH 运行期间生效；关闭期间的积压会在下次启动时补跑。'),
+            e('p', { className: 'ah-note' }, '这里整理的是已入库的 verified 知识（不是待审候选）：先反思找重复/过细/矛盾/过时/缺边界，再做知识库内校验、融合（合并/改写/冲突标待复核）并沉淀主题总纲（kind=index）。“全部入库”后的候选对账仍会在会话确认后自动进行，不占用这里的定时/立即触发。verified 被 AI 修改会保留 history、revision+1 并标“待复核”。'),
             !reconcileStatus
-              ? renderSpinner('正在读取整理队列…')
+              ? renderSpinner('正在读取已入库知识…')
               : e('div', null,
                 ...allProjects.map((p) => {
-                  const q = (reconcileStatus.queues && reconcileStatus.queues[p.id]) || { queued: 0, proposals: 0, total: 0 };
-                  const running = Array.isArray(reconcileStatus.running) && reconcileStatus.running.includes(p.id);
-                  return e('div', { className: 'ah-form-row', key: p.id, style: { marginTop: 8, flexWrap: 'wrap', alignItems: 'center' } },
-                    e('span', { className: 'ah-code', style: { minWidth: 110 } }, p.id),
-                    e('span', { className: 'ah-muted' }, `候选 ${q.queued ?? 0} · 提案 ${q.proposals ?? 0}`),
-                    e('span', { className: 'ah-spacer' }),
-                    running
-                      ? e('span', { className: 'ah-chip', 'data-tone': 'warn' }, '整理中…')
-                      : e('button', { type: 'button', className: 'ah-btn ah-btn-sm', disabled: busy !== '' || (q.total ?? 0) === 0, onClick: () => doReconcileNow(p.id) }, busy === `reconcile:${p.id}` ? '整理中…' : '立即整理'),
+                  const info = (reconcileStatus.projects && reconcileStatus.projects[p.id]) || { verified: 0, indexes: 0, needsReview: 0, lastRunAt: null, lastReflection: '', lastStats: null, running: false };
+                  const running = info.running || (Array.isArray(reconcileStatus.running) && reconcileStatus.running.includes(p.id));
+                  const lastText = info.lastRunAt ? `上次整理 ${new Date(info.lastRunAt).toLocaleString()}` : '尚未整理';
+                  return e('div', { key: p.id, style: { marginTop: 8 } },
+                    e('div', { className: 'ah-form-row', style: { flexWrap: 'wrap', alignItems: 'center' } },
+                      e('span', { className: 'ah-code', style: { minWidth: 110 } }, p.id),
+                      e('span', { className: 'ah-muted' }, `已验证 ${info.verified ?? 0} 条 · 主题总纲 ${info.indexes ?? 0} 篇 · 待复核 ${info.needsReview ?? 0} · ${lastText}`),
+                      e('span', { className: 'ah-spacer' }),
+                      running
+                        ? e('span', { className: 'ah-chip', 'data-tone': 'warn' }, '整理中…')
+                        : e('button', { type: 'button', className: 'ah-btn ah-btn-sm', disabled: busy !== '' || (info.verified ?? 0) === 0, onClick: () => doReconcileNow(p.id) }, busy === `reconcile:${p.id}` ? '整理中…' : '立即整理'),
+                    ),
+                    info.lastReflection ? e('div', { className: 'ah-note', style: { marginTop: 4 } }, `上次反思：${String(info.lastReflection).slice(0, 300)}`) : null,
                   );
                 }),
-                e('p', { className: 'ah-note' }, '「立即触发一次整理」和「立即整理」都会调用当前可用的模型路由（优先使用上次用过的模型）；若提示没有路由，请先在任意对话中发送一条消息。待整理为 0 时点击会直接提示无需整理，不会调用模型。'),
+                e('p', { className: 'ah-note' }, '「立即触发一次整理」和「立即整理」都会调用模型路由（优先使用上次用过的模型）；若提示没有路由，请先在任意对话中发送一条消息。每次处理一批已入库 verified 知识（优先最久未整理；大库可分多次整理）。没有已入库 verified 知识时按钮置灰，不调用模型。'),
               ),
           ),
           e('section', { className: 'ah-panel' },

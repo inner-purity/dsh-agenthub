@@ -94,9 +94,9 @@ flowchart LR
 | `autoRecallTimeoutMs` | `6000` | pctx 超时 |
 | `autoRecallMinScore` | `4` | 自动注入最低分 |
 | `autoRecallQueryTerms` | `12` | 查询词上限（英文 token + 中文 bigram） |
-| `autoCapture` | `true` | 兼容开关；v0.6 起逐轮询问已退役，只有旧会话里显式 `policy: auto` 仍排队 |
+| `autoCapture` | `true` | legacy；`apply()` 已完全不安装逐轮自动沉淀（旧 `policy: auto` 也不再写） |
 | `autoCaptureTimeoutMs` | `8000` | 兼容保留 |
-| `curator` | `true` | 旧版逐轮队列的 LLM curator（新流程以会话总结 + 自动整理为主） |
+| `curator` | `true` | legacy；旧逐轮队列/curator 已退役（工具也不注册） |
 | `curatorDelayMs` | `8000` | 结束后延迟 |
 | `curatorBatch` | `3` | 每次队列文件数上限 |
 | `curatorTimeoutMs` | `45000` | LLM 调用超时 |
@@ -109,8 +109,13 @@ flowchart LR
 | `reconcileDelayMs` | `6000` | 触发后延迟 |
 | `reconcileBatch` | `2` | 每轮处理的候选数 |
 | `reconcileProposalBatch` | `2` | 每轮处理的跨项目提案数 |
-| `reconcileTimeoutMs` | `60000` | 整理模型调用超时 |
-| `reconcileMaxOps` | `12` | 单个候选最多应用的 ops 数 |
+| `reconcileTimeoutMs` | `60000` | 入库对账模型调用超时 |
+| `reconcileMaxOps` | `12` | 单个新条目/候选最多应用的 ops 数 |
+| `knowledgeReview` | `true` | 已入库 verified 知识整理开关（也是定时检查开关） |
+| `knowledgeReviewMaxChars` | `30000` | 单批送模型的 verified 条目字符预算（优先最久未整理） |
+| `knowledgeReviewMaxEntries` | `30` | 单批最多条目数 |
+| `knowledgeReviewMaxOps` | `18` | 单次知识整理最多应用 ops |
+| `knowledgeReviewTimeoutMs` | `180000` | 知识整理模型调用超时 |
 | `client` | `true` | Web 路由、页面、`/agenthub` |
 | `officialSeedRepo` | `inner-purity/AgentHub-Seed` | Seed 官方仓库 |
 | `officialPluginRepo` | `inner-purity/dsh-agenthub` | 插件官方仓库 |
@@ -131,7 +136,8 @@ flowchart LR
 - 状态/项目：`state`、`validate`、`card`、`recall`、`review`、`workspace-bind`、`model-options`；
 - 知识：`knowledge-action`（新增 `review`）、`knowledge-create`、`knowledge-edit`、`knowledge-assist`；
 - 会话总结：`session-summary-state`、`session-summary-start`、`session-summary-confirm`、`session-summary-discard`；
-- 自动整理：`reconcile-status`、`reconcile-now`、`reconcile-set-schedule`；
+- 入库对账（reconcile，历史命名；会话确认/提案自动触发）：`reconcile-status`、`reconcile-now`、`reconcile-set-schedule`（Settings 已不再调用它们做“知识自动整理”）；
+- 知识自动整理（已入库 verified 知识）：`knowledge-review-status`、`knowledge-review-now`、`knowledge-review-set-schedule`；
 - 跨项目共享：`sharing-get`、`sharing-toggle`；
 - Hub/Seed：`hub-state`、`hub-bind`、`seed-releases`、`seed-install-release`、`plugin-releases`、`bootstrap`；`hub-init` 仅为兼容保留；
 - 旧版逐轮沉淀：`turn-kb-state`、`turn-kb-action`。
@@ -152,12 +158,22 @@ flowchart LR
 - **粒度与风格约束（0.6.1）**：`SESSION_SUMMARY_SYSTEM` 要求先把同一主题合并为 1 条（默认上限 `sessionSummaryMaxPoints = 3`），标题 ≤40 字符；`triggers` 2-5 个短词、`topics` 1-3 个高层标签且互不重复。`normalizeSummaryPoint` 用 `compactAiTitle`（去项目前缀、去日期/来源括号、冒号前主句优先、48 字符硬上限）与 `normalizeAiTags`（topics 小写去重≤3；triggers 去除项目名、与 topics 重复、大小写/空格-连字符变体近重复、≤5）兜底。已退役的 `agenthub_remember` 内部实现仍使用同一组 helper（仅测试用）；`cleanReconcileFields` 对整理器 update/propose 的 title/triggers/topics 也套用，防止自动整理把旧条目标题/标签又改长。调 prompt 时不要放宽这些上限，否则用户会看到条目膨胀。
 - 预览草稿只存在 host 内存 `sessionSummaryDrafts`，按 token 校验；确认前不写文件。确认“全部入库”时逐条 `pctx remember --status candidate --allow-duplicate`（`--topics/--visibility/--origin/--source`）后**立即 `pctx promote --by user`** → `verified`（`verified_by=user`）。用户已在前端确认过，因此不再把条目丢回 candidate inbox 让用户在 AgentHub 页点击“通过沉淀”。只有全部成功写入/提升后才推进游标并 `enqueueReconcileItems` + `scheduleReconcile`；后台整理只做对账（update/supersede/link 等），不产生第二份总结。
 - 会话游标在 `agenthub-sessions.json` 的 `sessions[<id>].summary = {lastSeq,lastTurn,entryIds,summaryText,updatedAt,mode}`。`pendingNew` = 当前会话最后 seq > `lastSeq`。不要直接把 outcoms 的 `lastTurn` 当总结游标。
-- 自动整理：队列 `projects/<id>/cache/reconcile-queue.json`，跨项目提案 `cache/reconcile-proposals.json`，日志 `knowledge/stats/reconcile.jsonl`。`runReconcileForProject` 先处理提案（不改写不属主条目），再逐候选 `recall --include-shared` 取相关项、`RECONCILE_SYSTEM` 产出 ops，由 `applyReconcileOps` 校验并应用：
+- 入库对账（reconcile；只处理新条目/提案，不是 knowledge-review）：队列 `projects/<id>/cache/reconcile-queue.json`，跨项目提案 `cache/reconcile-proposals.json`，日志 `knowledge/stats/reconcile.jsonl`。`runReconcileForProject` 先处理提案（不改写不属主条目），再逐候选 `recall --include-shared` 取相关项、`RECONCILE_SYSTEM` 产出 ops，由 `applyReconcileOps` 校验并应用：
   - `update` 只能落在 `origin == 当前项目` 的条目；`supersede/stale/link/conflict` 同样只允许写本项目的条目。
   - 跨项目条目只能 `propose`（目标项目必须是 sharing 中当前项目的直接邻居），由属主项目处理。**不要放开这条**，否则会绕过共享读权限与桥接泄漏约束。
   - `pctx edit --by ai` 对 verified 条目自动 `needs_review: true` 并归档旧版到 `knowledge/history/<id>/`；`pctx review` 清除。
   - ops 有数量上限；模型失败/非 JSON 时不从队列移除，避免丢候选；成功后移出队列。调度链仅在本次有进展时才继续，避免失败风暴。
-- 定时整理：`agenthub-settings.json.reconcileIntervalHours` 取 0/6/12/24/168；30 分钟 tick 检查是否到期；启动后补跑队列。`hostReconcileSetSchedule` 写设置，并可通过 `hostReconcileNow` 手动触发（按项目）。Client 的「立即触发一次整理」按钮 = 遍历所有待整理项目依次调用 `hostReconcileNow`（一次性的，不改 `intervalHours`、不改变 `lastScheduledAt`）；待整理为 0 时不调用模型，只提示无需整理。
+- 入库对账（reconcile）没有独立定时器：它由会话确认/提案自动触发；`installReconcileScheduler` 不再安装（`knowledgeReview=true` 时由新 scheduler 的 boot 调用 `catchUpReconcile` 补跑遗留队列）。旧 `reconcile-status/now/set-schedule` 路由只作历史兼容。
+
+### 已入库知识整理（knowledge-review；当前未发布的修正）
+
+- **语义**：这是用户说的「知识自动整理」——作用于 `knowledge/entries` 中 `status=verified` 的已入库条目，做反思 / 知识库内校验 / 融合 / 沉淀主题总纲；**不是** inbox 候选的入库对账。定时整理、Settings「立即触发一次整理/立即整理」、`/agenthub organize` 全部走本节。
+- **读取与选批**：`readVerifiedEntriesForProject` 列出 entries 文件并逐条 `pctx get`，只保留 verified（candidate/stale/superseded 不动）。`selectKnowledgeReviewBatch` 按 `reviewedAt` 最久未整理优先，受 `knowledgeReviewMaxChars` / `knowledgeReviewMaxEntries` 限制；输入可能只是全库一批，prompt 会声明只准引用本批 id。状态文件 `cache/knowledge-review-state.json`：`{lastRunAt,lastReflection,lastStats,reviewedAt}`；日志 `knowledge/stats/organize.jsonl`。
+- **模型**：`KNOWLEDGE_REVIEW_SYSTEM` + `buildKnowledgeReviewPrompt`；输入为 verified 条目的 JSON（id/title/kind/confidence/revision/topics/triggers/related/conflict_with/needs_review/body）。输出 `{reflection, ops}`；ops 复用 `applyReconcileOps`（options `{maxOps:knowledgeReviewMaxOps, allowCreateIndex:true}`）。
+- **ops**：`update`（合并/综合正文、压成更高层主题经验；verified 修改保留历史/revision+1/待复核）、`supersede`（被并条目 → keep）、`link`、`conflict`、`stale`；知识整理专用 `create`：只能新建 `kind=index` 的主题总纲，sourceIds 必须为本项目 verified id（最多 2 篇/轮）；用 `pctx remember --status verified --needs-review --source auto:knowledge-organize --source from-entry:<id> ...` 写入（需要 Seed feature `knowledge.review-pending-create`）。private 来源强制总纲 private；confidence 不高于最低来源 confidence。所有 AI 改动都会停留在待复核，不删除任何条目；冲突不裁决。
+- **容错**：模型失败/非 JSON 返回 `{ok:false}`，不写 `reviewedAt`/lastRunAt；ops 级错误累计到 `result.errors` 并写 journal；per-project `knowledgeReviewLocks` 防重入。没有 verified 条目直接 skipped，不调模型。
+- **定时/立即**：`installKnowledgeReviewScheduler` 在 boot（延迟 `reconcileDelayMs`）与 30 分钟 tick 检查 `knowledgeReviewIntervalHours`(0/6/12/24/168) + `lastKnowledgeReviewAt`；到期则 `runKnowledgeReviewDueProjects` 顺序跑所有项目。新 key 缺失时用旧 `reconcileIntervalHours` / `lastScheduledAt` 一次性迁移回退。`hostKnowledgeReviewSetSchedule` 写新 key，并重置 `lastKnowledgeReviewAt=now`（下一次到期再跑）；`hostKnowledgeReviewNow(project)` 只整理该项目（`hostKnowledgeReviewStatus` 提供每个项目 verified/indexes/needsReview/lastRunAt/lastReflection/lastStats）。Client 的全局「立即触发一次整理」遍历所有 `verified>0` 的项目调用 `knowledge-review-now`，不改定时设置；没有 verified 时只提示不调模型；模型路由优先设置中已保存的 `assistModel`，host 回退 `lastModelRoute`。
+- **已发布包仍是旧版**：Seed/插件当前版本号不 bump（按发布授权规则）；本地 pctx 已加 `--needs-review/--review-note`、feature `knowledge.review-pending-create`。发布时记得同步规格、版本记录与 release。
 
 ### Client 设置页
 
@@ -165,7 +181,7 @@ flowchart LR
 - 切换到已有 Seed：输入路径与“校验并绑定”同区；明确不复制/移动/删除文件。
 - 安装新 Seed：仓库输入有官方默认提示和“使用官方地址”按钮；输入留空按官方仓库读取；安装目录留空默认 `~/AgentHub-Seeds/v<version>`；迁移 projects 默认勾选并展示复制后果；按钮为“安装并切换”。
 - DSH 插件版本：共享相同官方默认/恢复逻辑；只给 zip/Release 链接，不自动替换插件。
-- 知识自动整理：标题行有「立即触发一次整理」按钮（一次性处理所有有队列/提案的项目，不改定时设置）与定时周期下拉（关闭 / 6 / 12 / 24 / 168 小时）；下方每个项目行有候选/提案数量与自己的「立即整理」按钮。`立即触发一次整理` 与项目行 `立即整理` 的模型路由优先级见上文；没有路由时会显示错误提示；待整理 0 条时全局按钮点击只提示“无需整理”，不请求模型。
+- 知识自动整理（已入库知识）：标题显示已入库 verified 总数、主题总纲篇数、待复核数；标题行有「立即触发一次整理」（对全部有 verified 的项目依次做一次知识整理，不改定时设置）与定时周期下拉（关闭 / 6 / 12 / 24 / 168 小时）；下方每个项目行显示 `已验证 N 条 · 主题总纲 M 篇 · 待复核 K · 上次整理时间`、上次反思摘要与自己的「立即整理」按钮（verified 0 时置灰）。模型路由优先级见上文；无路由报错；无 verified 时全局按钮提示无可整理，不调用模型；成功后 `setTick` 刷新状态。它不再显示候选/提案待整理计数。
 - 跨项目知识共享：对 Hub 中所有项目显示勾选矩阵；勾选调用 `sharing-toggle`（`pctx sharing --link/--unlink`）。关系对称；未在 `sharing.yaml` 中的项目不可见。`sharing-get` 的 `issues` 会显示未知项目等校验问题。
 - 知识页：候选/已验证条目显示 `origin`、`topics`、`needs_review`；待复核的 verified 条目有“标记已复核”按钮（走 `knowledge-action action=review`）。召回结果带“本项目/共享自 X”标签和优先级说明。编辑器可编辑 `topics` 与 `visibility`。
 - 版本列表：Host 和 Client 都按语义版本降序排序（正式版高于预发布）；列表 `.ah-release-list` 最大高度 420px、内部纵向滚动。**实测仅给 raw 分支 URL 加 `ts` 不能避开 GitHub CDN 缓存**：每次读取先通过 `git ls-remote` 取 `main` 当前 commit，再读取 commit-addressed 的 `raw.githubusercontent.com/.../<sha>/release-index.json`；git 不可用/失败时用 GitHub Contents API（最新），最后才回退 branch raw/jsDelivr。响应带 `indexUpdatedAt` 供 UI 显示索引新鲜度。
@@ -201,7 +217,7 @@ flowchart LR
 - **测试**：改 Host 后用隔离 `DSH_HOME` 和临时目标做 harness；改 UI 后至少 `node --check` 并在 DSH reload 后走一次 Settings。
 - **自升级边界**：插件只列出版本和下载链接，不自行替换；不自动原地迁移 Seed。
 - **会话总结**：`session-summary-start` 必须用新鲜快照（绕过缓存）并独占 busy 锁；确认时必须校验 draft token 与 sessionId；不要绕过预览直接写库。提醒：删除/修改 `agenthub-sessions.json` 里的 summary 会让卡片重新变成“未总结”，是预期（游标丢了）。
-- **自动整理与所有权**：跨项目条目只能 `propose`，不可直接 edit/supersede/stale/conflict；`update` 必须先校验 `origin === 当前项目`。所有 AI 修订必须走 `pctx edit --by ai` 以保留历史并设置 `needs_review`；不要直接写 markdown 覆盖。整理失败要保留队列，不要丢候选。
+- **入库对账 / 知识整理与所有权**：跨项目条目只能 `propose`，不可直接 edit/supersede/stale/conflict；`update` 必须先校验 `origin === 当前项目`。所有 AI 修订必须走 `pctx edit --by ai` 以保留历史并设置 `needs_review`；不要直接写 markdown 覆盖。入库对账失败要保留队列，不要丢候选；知识整理失败不写 reviewedAt，可重试。`knowledge-review` 的 `create` 只允许 `kind=index`、sourceIds 必须是本批/本项目 verified 条目，`allowCreateIndex` 只能在知识整理时传。
 - **共享关系**：`sharing.yaml` 是 Hub 根目录用户数据，对称、不可传递；读取关系只信任 pctx（不要缓存跨重启）。Seed 打包必须排除 `sharing.yaml`。跨项目召回（含自动注入）只有在 `knowledge.recall.shared` 特性存在时才启用。
 - **日志**：不要写 prompt/知识正文/完整 token；轮转旧文件 `agenthub.log.1` 可能保留旧格式但只保留一代。
 
