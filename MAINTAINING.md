@@ -157,7 +157,7 @@ flowchart LR
   - 跨项目条目只能 `propose`（目标项目必须是 sharing 中当前项目的直接邻居），由属主项目处理。**不要放开这条**，否则会绕过共享读权限与桥接泄漏约束。
   - `pctx edit --by ai` 对 verified 条目自动 `needs_review: true` 并归档旧版到 `knowledge/history/<id>/`；`pctx review` 清除。
   - ops 有数量上限；模型失败/非 JSON 时不从队列移除，避免丢候选；成功后移出队列。调度链仅在本次有进展时才继续，避免失败风暴。
-- 定时整理：`agenthub-settings.json.reconcileIntervalHours` 取 0/6/12/24/168；30 分钟 tick 检查是否到期；启动后补跑队列。`hostReconcileSetSchedule` 写设置，并可通过 `hostReconcileNow` 手动触发。
+- 定时整理：`agenthub-settings.json.reconcileIntervalHours` 取 0/6/12/24/168；30 分钟 tick 检查是否到期；启动后补跑队列。`hostReconcileSetSchedule` 写设置，并可通过 `hostReconcileNow` 手动触发（按项目）。Client 的「立即触发一次整理」按钮 = 遍历所有待整理项目依次调用 `hostReconcileNow`（一次性的，不改 `intervalHours`、不改变 `lastScheduledAt`）；待整理为 0 时不调用模型，只提示无需整理。
 
 ### Client 设置页
 
@@ -165,7 +165,7 @@ flowchart LR
 - 切换到已有 Seed：输入路径与“校验并绑定”同区；明确不复制/移动/删除文件。
 - 安装新 Seed：仓库输入有官方默认提示和“使用官方地址”按钮；输入留空按官方仓库读取；安装目录留空默认 `~/AgentHub-Seeds/v<version>`；迁移 projects 默认勾选并展示复制后果；按钮为“安装并切换”。
 - DSH 插件版本：共享相同官方默认/恢复逻辑；只给 zip/Release 链接，不自动替换插件。
-- 知识自动整理：每个项目的候选/提案数量、立即整理按钮、定时周期下拉（关闭 / 6 / 12 / 24 / 168 小时）。`立即整理` 的模型路由优先级见上文；没有路由时会显示错误提示。
+- 知识自动整理：标题行有「立即触发一次整理」按钮（一次性处理所有有队列/提案的项目，不改定时设置）与定时周期下拉（关闭 / 6 / 12 / 24 / 168 小时）；下方每个项目行有候选/提案数量与自己的「立即整理」按钮。`立即触发一次整理` 与项目行 `立即整理` 的模型路由优先级见上文；没有路由时会显示错误提示；待整理 0 条时全局按钮点击只提示“无需整理”，不请求模型。
 - 跨项目知识共享：对 Hub 中所有项目显示勾选矩阵；勾选调用 `sharing-toggle`（`pctx sharing --link/--unlink`）。关系对称；未在 `sharing.yaml` 中的项目不可见。`sharing-get` 的 `issues` 会显示未知项目等校验问题。
 - 知识页：候选/已验证条目显示 `origin`、`topics`、`needs_review`；待复核的 verified 条目有“标记已复核”按钮（走 `knowledge-action action=review`）。召回结果带“本项目/共享自 X”标签和优先级说明。编辑器可编辑 `topics` 与 `visibility`。
 - 版本列表：Host 和 Client 都按语义版本降序排序（正式版高于预发布）；列表 `.ah-release-list` 最大高度 420px、内部纵向滚动。**实测仅给 raw 分支 URL 加 `ts` 不能避开 GitHub CDN 缓存**：每次读取先通过 `git ls-remote` 取 `main` 当前 commit，再读取 commit-addressed 的 `raw.githubusercontent.com/.../<sha>/release-index.json`；git 不可用/失败时用 GitHub Contents API（最新），最后才回退 branch raw/jsDelivr。响应带 `indexUpdatedAt` 供 UI 显示索引新鲜度。

@@ -1047,6 +1047,47 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function doReconcileAllNow() {
+        if (busy !== '') return;
+        setNotice('');
+        setError('');
+        if (!reconcileStatus) { setError('正在读取整理队列，请稍候再试。'); return; }
+        const queues = reconcileStatus.queues || {};
+        const targets = allProjects
+          .map((p) => p.id)
+          .filter((id) => id && Number(queues[id]?.total ?? 0) > 0);
+        if (targets.length === 0) {
+          setNotice('当前没有待整理条目（候选 0 · 提案 0）；无需调用模型。');
+          setTick((t) => t + 1);
+          return;
+        }
+        setBusy('reconcile:all');
+        try {
+          const cut = assistModel.indexOf('|');
+          const provider = cut > 0 ? assistModel.slice(0, cut) : '';
+          const model = cut > 0 ? assistModel.slice(cut + 1) : '';
+          let processed = 0;
+          let proposalsProcessed = 0;
+          let remaining = 0;
+          const errors = [];
+          for (const project of targets) {
+            const res = await call('reconcile-now', { project, ...(provider && model ? { provider, model } : {}) }, 330000);
+            if (res?.ok === false) { errors.push(`${project}: ${res.error || '整理失败'}`); continue; }
+            processed += Number(res?.processed ?? 0);
+            proposalsProcessed += Number(res?.proposalsProcessed ?? 0);
+            remaining += Number(res?.remaining ?? 0);
+            if (Array.isArray(res?.errors) && res.errors.length) errors.push(...res.errors.map((x) => `${project}: ${x}`));
+          }
+          const firstErr = errors.length ? `；问题：${String(errors[0]).slice(0, 200)}` : '';
+          setNotice(`整理完成（全部项目，本轮一次）：候选 ${processed} 条，跨项目提案 ${proposalsProcessed} 条，剩余 ${remaining} 条${firstErr}`);
+          setTick((t) => t + 1);
+        } catch (err) {
+          setError(String(err?.message ?? err));
+        } finally {
+          setBusy('');
+        }
+      }
+
       async function doSetReconcileSchedule(ev) {
         const hours = Number(ev.target.value);
         if (busy !== '') return;
@@ -1958,6 +1999,12 @@ window.__ModuleLoader__.load({
               e('h2', { className: 'ah-h2' }, '知识自动整理'),
               reconcileStatus ? e('span', { className: 'ah-muted' }, `待整理 ${reconcileStatus.total ?? 0} 条`) : null,
               e('span', { className: 'ah-spacer' }),
+              e('button', {
+                type: 'button', className: 'ah-btn ah-btn-sm',
+                disabled: busy !== '' || !hub?.compatible || !reconcileStatus,
+                title: '立即处理所有项目的待整理队列与跨项目提案（只这一次，不改定时设置）',
+                onClick: doReconcileAllNow,
+              }, busy === 'reconcile:all' ? '整理中…' : '立即触发一次整理'),
               e('select', {
                 className: 'ah-select', style: { maxWidth: 240 }, value: String(reconcileStatus?.intervalHours ?? 0),
                 disabled: busy !== '' || !hub?.compatible,
@@ -1971,7 +2018,7 @@ window.__ModuleLoader__.load({
                 e('option', { value: '168' }, '每周'),
               ),
             ),
-            e('p', { className: 'ah-note' }, '会话总结确认后会自动异步对账整理：Agent 判断新增 / 重复 / 补充 / 修正 / 冲突 / 失效，自动应用变更并保留历史。verified 条目被 AI 修改后会标“待复核”，可在知识页确认。定时整理只在 DSH 运行期间生效；关闭期间的积压会在下次启动时补跑。'),
+            e('p', { className: 'ah-note' }, '会话总结确认后会自动异步对账整理：Agent 判断新增 / 重复 / 补充 / 修正 / 冲突 / 失效，自动应用变更并保留历史。verified 条目被 AI 修改后会标“待复核”，可在知识页确认。需要马上处理就点上方「立即触发一次整理」（一次性处理所有项目的待整理队列，不改定时设置），也可以用各项目行的「立即整理」。定时整理只在 DSH 运行期间生效；关闭期间的积压会在下次启动时补跑。'),
             !reconcileStatus
               ? renderSpinner('正在读取整理队列…')
               : e('div', null,
@@ -1987,7 +2034,7 @@ window.__ModuleLoader__.load({
                       : e('button', { type: 'button', className: 'ah-btn ah-btn-sm', disabled: busy !== '' || (q.total ?? 0) === 0, onClick: () => doReconcileNow(p.id) }, busy === `reconcile:${p.id}` ? '整理中…' : '立即整理'),
                   );
                 }),
-                e('p', { className: 'ah-note' }, '“立即整理”会调用当前可用的模型路由：优先使用上次的模型；若提示没有路由，请先在任意对话中发送一条消息。'),
+                e('p', { className: 'ah-note' }, '「立即触发一次整理」和「立即整理」都会调用当前可用的模型路由（优先使用上次用过的模型）；若提示没有路由，请先在任意对话中发送一条消息。待整理为 0 时点击会直接提示无需整理，不会调用模型。'),
               ),
           ),
           e('section', { className: 'ah-panel' },
